@@ -577,7 +577,7 @@ class RecoveryStatusAndCancellationTests(unittest.TestCase):
         )
         self.assertEqual(calls, [907, 907])
 
-    def test_persistent_error_does_not_repeat_after_successful_post(self):
+    def test_persistent_error_repeats_after_successful_post(self):
         mod = load_module()
         tracker = mod.ErrorRecoveryTracker()
         tracker.semantic_retry_seconds = 0.0
@@ -597,15 +597,15 @@ class RecoveryStatusAndCancellationTests(unittest.TestCase):
         )
         self.assertEqual(
             mod.process_codex_recovery_snapshots([snapshot], tracker, sender),
-            (False, "http-429", None),
+            (True, "http-429", True),
         )
         self.assertEqual(
             mod.process_codex_recovery_snapshots([snapshot], tracker, sender),
-            (False, "http-429", None),
+            (True, "http-429", True),
         )
-        self.assertEqual(calls, [912])
+        self.assertEqual(calls, [912, 912, 912])
 
-    def test_successful_error_delivery_is_one_shot_even_when_legacy_cap_is_one(self):
+    def test_successful_error_delivery_repeats_even_when_legacy_cap_is_one(self):
         mod = load_module()
         tracker = mod.ErrorRecoveryTracker()
         tracker.semantic_retry_seconds = 0.0
@@ -629,11 +629,11 @@ class RecoveryStatusAndCancellationTests(unittest.TestCase):
         )
         self.assertEqual(
             mod.process_codex_recovery_snapshots([error], tracker, sender),
-            (False, "http-429", None),
+            (True, "http-429", True),
         )
         self.assertEqual(
             mod.process_codex_recovery_snapshots([error], tracker, sender),
-            (False, "http-429", None),
+            (True, "http-429", True),
         )
         self.assertEqual(
             mod.process_codex_recovery_snapshots([working], tracker, sender),
@@ -643,7 +643,7 @@ class RecoveryStatusAndCancellationTests(unittest.TestCase):
             mod.process_codex_recovery_snapshots([error], tracker, sender),
             (False, "http-429", None),
         )
-        self.assertEqual(calls, [921])
+        self.assertEqual(calls, [921, 921, 921])
 
     def test_error_does_not_rearm_from_ready_without_visible_working_status(self):
         mod = load_module()
@@ -780,7 +780,7 @@ class RecoveryStatusAndCancellationTests(unittest.TestCase):
         self.assertEqual(calls, [904])
 
 
-    def test_each_error_window_has_its_own_one_shot_tracker(self):
+    def test_each_error_window_has_its_own_continuous_tracker(self):
         mod = load_module()
         trackers = {}
         calls = []
@@ -810,7 +810,7 @@ class RecoveryStatusAndCancellationTests(unittest.TestCase):
         self.assertEqual(repeat, [])
         self.assertEqual(calls, [905, 906])
 
-    def test_capacity_retries_independently_of_one_shot_rate_limit_window(self):
+    def test_capacity_and_rate_limit_retry_independently(self):
         mod = load_module()
         trackers = {
             914: mod.ErrorRecoveryTracker(),
@@ -842,15 +842,15 @@ class RecoveryStatusAndCancellationTests(unittest.TestCase):
         )
         self.assertEqual(
             mod.process_codex_recovery_snapshots_multi(snapshots, trackers, sender),
-            [(915, "model-capacity", True)],
+            [(914, "http-429", True), (915, "model-capacity", True)],
         )
         self.assertEqual(
             mod.process_codex_recovery_snapshots_multi(snapshots, trackers, sender),
-            [(915, "model-capacity", True)],
+            [(914, "http-429", True), (915, "model-capacity", True)],
         )
-        self.assertEqual(calls, [914, 915, 915, 915])
+        self.assertEqual(calls, [914, 915, 914, 915, 914, 915])
 
-    def test_503_retries_independently_of_one_shot_429(self):
+    def test_503_and_429_retry_independently(self):
         mod = load_module()
         trackers = {922: mod.ErrorRecoveryTracker(), 923: mod.ErrorRecoveryTracker()}
         for tracker in trackers.values():
@@ -880,12 +880,12 @@ class RecoveryStatusAndCancellationTests(unittest.TestCase):
         for _ in range(3):
             self.assertEqual(
                 mod.process_codex_recovery_snapshots_multi(snapshots, trackers, sender),
-                [(923, "http-503", True)],
+                [(922, "http-429", True), (923, "http-503", True)],
             )
 
-        self.assertEqual(calls, [922, 923, 923, 923, 923])
+        self.assertEqual(calls, [922, 923, 922, 923, 922, 923, 922, 923])
 
-    def test_other_error_families_keep_one_shot_policy(self):
+    def test_all_error_families_keep_continuous_policy(self):
         mod = load_module()
         for text, signature in (
             ("OpenAI Codex\n■ exceeded retry limit", "retry-limit"),
@@ -911,9 +911,9 @@ class RecoveryStatusAndCancellationTests(unittest.TestCase):
                 for _ in range(2):
                     self.assertEqual(
                         mod.process_codex_recovery_snapshots([snapshot], tracker, sender),
-                        (False, signature, None),
+                        (True, signature, True),
                     )
-                self.assertEqual(calls, [924])
+                self.assertEqual(calls, [924, 924, 924])
 
     def test_three_503_windows_retry_independently(self):
         mod = load_module()

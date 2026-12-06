@@ -12,17 +12,16 @@ A Windows watchdog for **OpenAI Codex CLI** that automatically presses
 ### Quick summary / 快速了解
 
 **English:** A Windows watchdog for OpenAI Codex CLI that safely auto-confirms
-one-shot prompts and recovers transient errors without stealing focus. Ordinary
-transient errors are continued once after successful delivery. A persistent model
-capacity warning or HTTP 503 is retried every 3 seconds while fresh error
-evidence remains. A fresh authoritative
-`Working (duration)` or `Compacting context (duration)` status stops retries.
-Draft text, recent typing, an explicit interruption, or an ambiguous pane blocks input.
+one-shot prompts and recovers transient errors without stealing focus. Every
+recognized recovery error is retried every 3 seconds while fresh error evidence
+remains. A fresh authoritative `Working (duration)`, `Compacting context
+(duration)`, or `Worked for (duration)` status stops retries. Draft text, recent
+typing, an explicit interruption, or an ambiguous pane blocks input.
 
 **中文：** Windows 下的 OpenAI Codex CLI 守护工具，可在不抢占焦点的情况下
-自动确认一次性授权并恢复瞬时错误。普通瞬时错误成功发送一次后等待状态确认；
-持续的模型容量不足或 HTTP 503 每 3 秒重试，
-直到检测到新的权威状态 `Working (duration)` 或 `Compacting context (duration)`。
+自动确认一次性授权并恢复瞬时错误。所有已识别的恢复错误都会在错误证据仍存在时
+按 3 秒间隔重试，直到检测到权威状态 `Working (duration)`、
+`Compacting context (duration)` 或任务完成状态 `Worked for (duration)`。
 草稿、近期键盘输入、主动中断及无法确定输入目标的多窗格都会阻止自动输入。
 
 > **Tested on:** Windows Terminal + `codex-cli` 0.156.x. The code also ships a
@@ -30,7 +29,15 @@ Draft text, recent typing, an explicit interruption, or an ambiguous pane blocks
 > only run the CLI flow end-to-end; the desktop path is included as-is and is
 > community-tested at best.
 
-## v1.4.0 / 本次更新
+## v1.4.1 / 本次更新
+
+- Keeps every recognized recovery error active until `Working`, `Compacting context`,
+  `Worked for`, or an explicit user interruption is read back.
+- Retries failed deliveries past the legacy attempt cap while preserving draft,
+  approval, queue and ambiguous-input guards.
+- 持续所有已识别错误，`Worked for + 计时` 代表任务完成并停止发送“继续”。
+
+## v1.4.0 / 先前更新
 
 - Keeps continuous capacity/503 recovery active until authoritative processing readback.
 - Preserves public frozen, language-override, APPDATA diagnostics and portable-launcher contracts.
@@ -138,12 +145,10 @@ yank focus away from whatever you are doing.
 - **One-shot approval auto-confirm** for the inline TUI menus
   (`Yes, proceed` / `Yes, just this once`) — the primary, author-tested path.
 - **Error self-recovery**: on a visible `429` / `5xx` / capacity / stream-error
-  line it posts `继续！` or `continue` + <kbd>Enter</kbd>, then waits for an authoritative
-  `Working (… • esc to interrupt)` or `Compacting context (…)` status before
-  re-arming. Successful sends are not repeated just because UIA readback is
-  delayed. Persistent capacity warnings and HTTP 503 errors retry every
-  3 seconds until an authoritative working status appears. Stale
-  transcript lines and historical errors are ignored.
+  line it posts `继续！` or `continue` + <kbd>Enter</kbd>, then keeps retrying
+  while fresh error evidence remains. `Working (… • esc to interrupt)`,
+  `Compacting context (…)`, `Worked for (…)`, or an explicit interruption stops
+  the recovery episode. Stale transcript lines and historical errors are ignored.
 - **Multi-window aware**: each terminal HWND is tracked independently.
 - **Focus-safe**: keyboard input is delivered with `PostMessageW` /
   `WM_CHAR` directly to the terminal's `InputSite`; the foreground window stays
@@ -250,8 +255,8 @@ All tuning is via environment variables — no config file to edit.
 | `CODEX_AUTO_CONFIRM_RECOVERY_POLL_SECONDS` | `0.25` | How often the UIA scanner wakes up. |
 | `CODEX_AUTO_CONFIRM_SCAN_TIMEOUT_SECONDS` | `1.5` | Timeout for one in-flight UIA scan. |
 | `CODEX_AUTO_CONFIRM_SNAPSHOT_MAX_AGE_SECONDS` | `0.5` | Discard nonempty UIA responses older than this from scan start (minimum 0.1 s). |
-| `CODEX_AUTO_CONFIRM_CONFIRMATION_TIMEOUT_SECONDS` | `5.0` | Compatibility setting; a successful delivery is not resent while the same error remains visible. |
-| `CODEX_AUTO_CONFIRM_SEMANTIC_RETRY_SECONDS` | `3.0` | Retry interval for persistent capacity warnings and HTTP 503 (minimum 1.2 seconds). |
+| `CODEX_AUTO_CONFIRM_CONFIRMATION_TIMEOUT_SECONDS` | `5.0` | Compatibility setting for the paced recovery loop. |
+| `CODEX_AUTO_CONFIRM_SEMANTIC_RETRY_SECONDS` | `3.0` | Retry interval for every recognized persistent recovery error (minimum 1.2 seconds). |
 | `CODEX_AUTO_CONFIRM_POWERSHELL` | `powershell.exe` | Path to the PowerShell executable used for the UIA helper. |
 
 See [`docs/RUNBOOK.md`](docs/RUNBOOK.md) for the full list and the exact

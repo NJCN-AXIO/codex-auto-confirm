@@ -9,7 +9,7 @@ current error snapshot. Window titles alone never authorize an Enter keypress.
 
 from __future__ import annotations
 
-__version__ = "1.4.0"
+__version__ = "1.4.1"
 
 import copy
 import ctypes
@@ -146,9 +146,24 @@ DESKTOP_POLL_SECONDS = max(
     0.25,
     float(os.environ.get("CODEX_AUTO_CONFIRM_DESKTOP_POLL_SECONDS", "1.0")),
 )
-# Capacity and 503 errors remain pending until processing is read back.
-# Each retry requires fresh error evidence and passes the input guards.
-CONTINUOUS_RECOVERY_SIGNATURES = frozenset(("model-capacity", "http-503"))
+# Every recognized terminal recovery error remains pending until Codex shows a
+# live Working/Compacting status or the user explicitly interrupts it. Each
+# retry still requires fresh error evidence and passes the input guards.
+CONTINUOUS_RECOVERY_SIGNATURES = frozenset(
+    (
+        "model-capacity",
+        "http-429",
+        "http-500",
+        "http-501",
+        "http-502",
+        "http-503",
+        "http-504",
+        "api-error",
+        "stream-disconnected",
+        "retry-limit",
+        "visible-error",
+    )
+)
 RECOVERY_RETRY_SECONDS = None
 AUTO_CONTINUE_MESSAGE = "\u7ee7\u7eed\uff01"
 RECOVERY_TEXT_ZH = AUTO_CONTINUE_MESSAGE

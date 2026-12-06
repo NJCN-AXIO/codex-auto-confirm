@@ -1,5 +1,23 @@
 # Runbook — Codex Auto Confirm
 
+## v1.4.1: all recognized recovery errors remain active until completion
+
+Every signature produced by the recovery matcher (`429`, `500`–`504`, model
+capacity, retry-limit, structured API, stream-disconnect and generic visible
+errors) remains eligible for paced `继续！` delivery while fresh error evidence
+is visible. A failed post no longer stops at the legacy delivery-attempt cap for
+these recovery episodes. The current input/status area is considered complete
+when it shows `Working (<duration>)`, `Compacting context (<duration>)`, or
+`Worked for (<duration>)`; the latter means the task finished and must not
+receive another continuation. `Conversation interrupted` is an explicit user
+stop. Drafts, recent typing, approval menus, queued submissions, reconnecting,
+ambiguous panes and missing/partial readback continue to block input.
+
+This section supersedes the older one-shot wording for non-capacity errors
+below. The public package keeps its existing frozen-runtime, language-override,
+APPDATA log and portable-launcher boundaries; raw journals and machine-specific
+captures remain private.
+
 ## v1.4.0: continuous recovery owner
 
 Capacity and HTTP 503 continuations remain pending until fresh error evidence and authoritative Working/Compacting readback. Existing approval, draft, input, pane and delivery guards remain in force. Reader diagnostics stay bounded and frozen runtime files use `%APPDATA%\codex-auto-confirm`; raw journals and machine-specific captures remain private.
@@ -96,8 +114,8 @@ key-up cleanup. Focus/global input APIs are not introduced.
 
 Nonempty snapshots older than 0.5 seconds from scan start are unknown. Error
 continuation takes an independent fresh preflight; current Working, queued
-messages, ambiguity, drafts and recent input block it. Persistent capacity/503
-recovery retains its existing handling for cropped/incomplete composer ranges:
+messages, ambiguity, drafts and recent input block it. All recognized error
+families retain the existing handling for cropped/incomplete composer ranges:
 two incomplete fresh preflights can permit a retry based on the original error
 snapshot, while all negative guards still apply. Partial output cannot clear a
 Working barrier. A matching submitted continuation checkpoint distinguishes a
@@ -107,7 +125,8 @@ does not become the monitor's own continuation.
 
 The former account-pool five-second environment setting is superseded by the
 common `CODEX_AUTO_CONFIRM_SEMANTIC_RETRY_SECONDS` (default three seconds).
-Other errors retain their one-shot successful-delivery policy.
+Every recognized error uses that paced retry policy until a completion or
+explicit interruption status is read back.
 
 Health writes atomically every two seconds, reports pending as stalled after
 ten seconds and missing fresh UIA after five seconds. Eligible stalled readers
@@ -216,9 +235,8 @@ automatic activations.
 
 | Current error | Successful delivery policy |
 | --- | --- |
-| Model capacity warning | Retry every 3 s while a fresh warning persists. |
-| Any current contextual HTTP 503 | Retry every 3 s while fresh error evidence persists. |
-| Other error | One successful continuation per visible episode. |
+| Any recognized recovery error | Retry every 3 s while fresh error evidence persists. |
+| `Worked for (<duration>)` or explicit interruption | Stop and do not send another continuation. |
 
 Failed posts retry every 0.35 s. Non-continuous errors stop after three
 consecutive failures; capacity/503 errors keep paced retries pending. Successful

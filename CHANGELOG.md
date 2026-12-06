@@ -1,5 +1,22 @@
 # Changelog
 
+## [1.4.1] - 2026-12-06
+
+### Fixed / 修复
+
+- Keep every recognized recovery error pending until a live `Working`,
+  `Compacting context`, `Worked for` completion status, or explicit user
+  interruption is read back.
+- Continue retrying failed deliveries past the legacy attempt cap while
+  preserving draft, approval, queue and ambiguous-input guards.
+- 修复 429、502/504、重试上限、结构化 API、流断开及通用错误只发送几次后停止的问题；
+  `Worked for + 计时` 明确代表任务完成，不再发送“继续”。
+
+### Verification / 验收
+
+- The focused recovery suites pass 91 tests, and the complete public Codex
+  auto-confirm suite passes with the existing packaging seams intact.
+
 ## [1.4.0] - 2026-12-06
 
 ### Fixed / 修复
