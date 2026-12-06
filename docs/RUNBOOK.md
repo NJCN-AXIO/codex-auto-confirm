@@ -1,5 +1,21 @@
 # Runbook — Codex Auto Confirm
 
+## v1.4.2: status contract and recovery after Working disappears
+
+Every recognized current error remains eligible for paced `继续！` delivery
+until the input/status area shows a live `Working (<duration>)`, a terminal
+`Worked for (<duration>)`, or the user explicitly interrupts the task. A
+`Worked for` completion latch survives empty UIA redraws and later stale error
+lines. `Compacting context` and `Reconnecting` do not confirm recovery; if an
+error remains visible, retries continue at the configured interval.
+
+When `Working` briefly appears and then disappears while the same error remains,
+resume paced retries without requiring a separate continuation checkpoint.
+This covers UIA reads that omit the submitted Continue row. The retry interval
+still applies, and each send must pass fresh-read, draft, approval, queue,
+ambiguous-pane and recent-input guards. An explicit `Conversation interrupted`
+remains a persistent user-stop barrier.
+
 ## v1.4.1: all recognized recovery errors remain active until completion
 
 Every signature produced by the recovery matcher (`429`, `500`–`504`, model
@@ -7,11 +23,11 @@ capacity, retry-limit, structured API, stream-disconnect and generic visible
 errors) remains eligible for paced `继续！` delivery while fresh error evidence
 is visible. A failed post no longer stops at the legacy delivery-attempt cap for
 these recovery episodes. The current input/status area is considered complete
-when it shows `Working (<duration>)`, `Compacting context (<duration>)`, or
-`Worked for (<duration>)`; the latter means the task finished and must not
-receive another continuation. `Conversation interrupted` is an explicit user
-stop. Drafts, recent typing, approval menus, queued submissions, reconnecting,
-ambiguous panes and missing/partial readback continue to block input.
+when it shows `Working (<duration>)` or `Worked for (<duration>)`; the latter
+means the task finished and must not receive another continuation.
+`Conversation interrupted` is an explicit user stop. Drafts, recent typing,
+approval menus, queued submissions, ambiguous panes and missing/partial
+readback continue to block input.
 
 This section supersedes the older one-shot wording for non-capacity errors
 below. The public package keeps its existing frozen-runtime, language-override,
@@ -246,20 +262,17 @@ the same episode. Each HWND is independent.
 
 ### Authoritative status and stop barriers
 
-- Current `Working (duration)` or `Compacting context (duration)` stops retries.
-  Seconds/minutes/hours and localized units are accepted; `esc to interrupt`
-  is optional. Known spinners may split label and duration, including blank UIA
-  ranges between them. Both scans join at most five nonempty rows and retain
-  the existing decoration/prose guards. Quoted/indented
-  examples and arbitrary prose never qualify.
-- Working/Compacting binds a still-visible old error to a barrier. If redraw
-  drops that row, the stale signature stays quiet. A clean processing readback
-  re-arms a later real error.
-- `Reconnecting... n/5` pauses recovery. When it disappears the existing
-  tracker can recognize a new final-error edge; it does not send while reconnecting.
+- Only current `Working (duration)` stops retries. Seconds/minutes/hours and
+  localized units are accepted; `esc to interrupt` is optional. Known spinners
+  may split the label and duration, including blank UIA ranges between them.
+  Quoted/indented examples and arbitrary prose never qualify.
+- A `Worked for (duration)` row marks completion and keeps a persistent stop
+  barrier across empty UIA redraws and later stale errors.
+- `Compacting context` and `Reconnecting... n/5` do not confirm recovery. If an
+  error remains visible, paced retries continue; user drafts, queued submissions,
+  approval menus, pane ambiguity and incomplete readbacks still block input.
 - `Conversation interrupted` is an intentional ESC stop. Its barrier survives
-  scrolling until a later real Working/Compacting status. Draft quotes cannot
-  create this barrier.
+  scrolling until a later real Working status. Draft quotes cannot create it.
 - Empty, missing, malformed or incomplete scans are unknown reads. They cannot
   clear live HWND state or its ESC barrier. Only closed HWNDs are pruned.
 - F9 off resets trackers. An unrelated window's status cannot suppress another.

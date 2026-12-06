@@ -25,7 +25,7 @@ MENU = (
     "› 1. Yes, proceed (y)\n"
     "  2. No, and tell Codex what to do differently (esc)"
 )
-ACTION_REQUIRED_TITLE = "[ ! ] Action Required | Respond to greeting | EXAMPLE-PC"
+ACTION_REQUIRED_TITLE = "[ ! ] Action Required | Respond to greeting | PC-20260522"
 ACTION_REQUIRED_SELECTED_ONCE_WITHOUT_DENY = (
     "› 1. Yes, proceed (y)\n"
     "  2. Yes, and don't ask again for commands that start with `rtk proxy`\n"
@@ -42,7 +42,7 @@ def snapshot(text, hwnd=901):
 
 
 class ObservationLossTests(unittest.TestCase):
-    def test_working_with_stale_capacity_establishes_a_status_barrier(self):
+    def test_working_with_stale_capacity_suppresses_only_while_working_is_visible(self):
         module = load_module()
         trackers = {}
         sender = Mock(return_value=True)
@@ -56,8 +56,8 @@ class ObservationLossTests(unittest.TestCase):
             self.assertTrue(trackers[901].working_seen)
             self.assertEqual(module.process_codex_recovery_snapshots_multi(
                 [snapshot(CAPACITY)], trackers, sender
-            ), [])
-        sender.assert_not_called()
+            ), [(901, "model-capacity", True)])
+        sender.assert_called_once_with(901)
 
     def test_split_working_status_with_spinner_still_blocks_capacity_recovery(self):
         module = load_module()

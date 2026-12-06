@@ -1,12 +1,30 @@
 # Changelog
 
+## [1.4.2] - 2026-12-06
+
+### Fixed / 修复
+
+- Resume paced retries when the same visible error remains after a transient
+  `Working` status disappears, even if UI Automation missed the continuation
+  checkpoint.
+- Keep `Worked for + duration` as a persistent completion barrier across empty
+  redraws and later stale errors.
+- Treat only current `Working + duration` as running. `Compacting context` and
+  `Reconnecting` do not confirm recovery.
+- 修复短暂出现 `Working` 后同一报错被续接检查点永久压住的问题；错误仍可见时按原
+  间隔继续重试。`Worked for + 计时` 持久终止续发；只有当前 `Working + 计时` 表示正常。
+
+### Verification / 验收
+
+- Focused regressions reproduce both missing retry and lost completion-barrier
+  cases before the fix. The complete public package suite passes all 365 tests.
+
 ## [1.4.1] - 2026-12-06
 
 ### Fixed / 修复
 
 - Keep every recognized recovery error pending until a live `Working`,
-  `Compacting context`, `Worked for` completion status, or explicit user
-  interruption is read back.
+  `Worked for` completion status, or explicit user interruption is read back.
 - Continue retrying failed deliveries past the legacy attempt cap while
   preserving draft, approval, queue and ambiguous-input guards.
 - 修复 429、502/504、重试上限、结构化 API、流断开及通用错误只发送几次后停止的问题；

@@ -14,14 +14,15 @@ A Windows watchdog for **OpenAI Codex CLI** that automatically presses
 **English:** A Windows watchdog for OpenAI Codex CLI that safely auto-confirms
 one-shot prompts and recovers transient errors without stealing focus. Every
 recognized recovery error is retried every 3 seconds while fresh error evidence
-remains. A fresh authoritative `Working (duration)`, `Compacting context
-(duration)`, or `Worked for (duration)` status stops retries. Draft text, recent
+remains. Only a fresh `Working (duration)` confirms that the task is running;
+`Worked for (duration)` confirms completion and permanently stops retries for
+that task. Other status text does not count as success. Draft text, recent
 typing, an explicit interruption, or an ambiguous pane blocks input.
 
 **中文：** Windows 下的 OpenAI Codex CLI 守护工具，可在不抢占焦点的情况下
 自动确认一次性授权并恢复瞬时错误。所有已识别的恢复错误都会在错误证据仍存在时
-按 3 秒间隔重试，直到检测到权威状态 `Working (duration)`、
-`Compacting context (duration)` 或任务完成状态 `Worked for (duration)`。
+按 3 秒间隔重试；只有当前 `Working (duration)` 表示任务正常运行，
+`Worked for (duration)` 表示任务完成并永久停止续发。
 草稿、近期键盘输入、主动中断及无法确定输入目标的多窗格都会阻止自动输入。
 
 > **Tested on:** Windows Terminal + `codex-cli` 0.156.x. The code also ships a
@@ -29,10 +30,18 @@ typing, an explicit interruption, or an ambiguous pane blocks input.
 > only run the CLI flow end-to-end; the desktop path is included as-is and is
 > community-tested at best.
 
-## v1.4.1 / 本次更新
+## v1.4.2 / 本次更新
 
-- Keeps every recognized recovery error active until `Working`, `Compacting context`,
-  `Worked for`, or an explicit user interruption is read back.
+- Resumes paced retries when the same visible error remains after `Working` disappears, even when UI Automation missed a continuation checkpoint.
+- Keeps `Worked for + duration` as a persistent completion barrier across empty redraws and later stale errors.
+- Treats only current `Working + duration` as running; `Compacting context` and `Reconnecting` do not confirm recovery.
+- `Working` 消失后若错误仍在，按原间隔继续发送；无需额外续接检查点。
+- `Worked for + 计时` 持久表示任务完成；只有当前 `Working + 计时` 表示正常运行。
+
+## v1.4.1 / 先前更新
+
+- Keeps every recognized recovery error active until `Working`, `Worked for`, or
+  an explicit user interruption is read back.
 - Retries failed deliveries past the legacy attempt cap while preserving draft,
   approval, queue and ambiguous-input guards.
 - 持续所有已识别错误，`Worked for + 计时` 代表任务完成并停止发送“继续”。
@@ -146,9 +155,9 @@ yank focus away from whatever you are doing.
   (`Yes, proceed` / `Yes, just this once`) — the primary, author-tested path.
 - **Error self-recovery**: on a visible `429` / `5xx` / capacity / stream-error
   line it posts `继续！` or `continue` + <kbd>Enter</kbd>, then keeps retrying
-  while fresh error evidence remains. `Working (… • esc to interrupt)`,
-  `Compacting context (…)`, `Worked for (…)`, or an explicit interruption stops
-  the recovery episode. Stale transcript lines and historical errors are ignored.
+  while fresh error evidence remains. Only `Working (… • esc to interrupt)`
+  confirms the task is running; `Worked for (…)` or an explicit interruption
+  stops recovery. Stale transcript lines and historical errors are ignored.
 - **Multi-window aware**: each terminal HWND is tracked independently.
 - **Focus-safe**: keyboard input is delivered with `PostMessageW` /
   `WM_CHAR` directly to the terminal's `InputSite`; the foreground window stays

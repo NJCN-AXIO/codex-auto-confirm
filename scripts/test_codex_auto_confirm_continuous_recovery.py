@@ -62,7 +62,7 @@ class ContinuousRecoveryTests(unittest.TestCase):
                 (False, None, None))
         self.assertEqual(calls, [])
 
-    def test_working_split_across_four_ranges_stops_pending_retries(self):
+    def test_working_split_across_four_ranges_blocks_only_until_status_disappears(self):
         mod = load_module()
         tracker = mod.ErrorRecoveryTracker()
         tracker.semantic_retry_seconds = 0.0
@@ -73,8 +73,8 @@ class ContinuousRecoveryTests(unittest.TestCase):
         self.assertEqual(mod.process_codex_recovery_snapshots([working], tracker, sender),
                          (False, None, None))
         self.assertEqual(mod.process_codex_recovery_snapshots([snapshot(CAPACITY)], tracker, sender),
-                         (False, "model-capacity", None))
-        self.assertEqual(calls, [951])
+                         (True, "model-capacity", True))
+        self.assertEqual(calls, [951, 951])
 
     def test_split_working_with_intervening_prose_is_not_status(self):
         mod = load_module()
@@ -101,7 +101,8 @@ class ContinuousRecoveryTests(unittest.TestCase):
         tracker = mod.ErrorRecoveryTracker()
         calls = []
         text = "Worked for 2m 27s\n" + CAPACITY + "\n› "
-        self.assertTrue(mod._working_status_active(text))
+        self.assertFalse(mod._working_status_active(text))
+        self.assertTrue(mod._worked_for_status_active(text))
         self.assertEqual(mod.process_codex_recovery_snapshots(
             [snapshot(text)], tracker, lambda hwnd: calls.append(hwnd) or True),
             (False, None, None))
@@ -109,7 +110,7 @@ class ContinuousRecoveryTests(unittest.TestCase):
 
     def test_worked_for_allows_known_ui_decoration_suffix(self):
         mod = load_module()
-        self.assertTrue(mod._working_status_active(
+        self.assertTrue(mod._worked_for_status_active(
             "Worked for 2m 27s •\n" + CAPACITY + "\n› "
         ))
 

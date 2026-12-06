@@ -9,7 +9,7 @@ current error snapshot. Window titles alone never authorize an Enter keypress.
 
 from __future__ import annotations
 
-__version__ = "1.4.1"
+__version__ = "1.4.2"
 
 import copy
 import ctypes
@@ -147,7 +147,7 @@ DESKTOP_POLL_SECONDS = max(
     float(os.environ.get("CODEX_AUTO_CONFIRM_DESKTOP_POLL_SECONDS", "1.0")),
 )
 # Every recognized terminal recovery error remains pending until Codex shows a
-# live Working/Compacting status or the user explicitly interrupts it. Each
+# live Working duration or the user explicitly interrupts it. Each
 # retry still requires fresh error evidence and passes the input guards.
 CONTINUOUS_RECOVERY_SIGNATURES = frozenset(
     (
@@ -1384,7 +1384,7 @@ def _status_candidate(line: str) -> str:
 
 
 def _working_status_line(line: str) -> bool:
-    """Return True for the visible Codex Working duration status line.
+    """Return True only for a live Codex Working duration status line.
 
     Codex has used both English and localized duration units.  The status is
     authoritative even when an older error line remains in the same viewport.
@@ -1396,8 +1396,14 @@ def _working_status_line(line: str) -> bool:
     # duration. Permit only known decorative/spinner characters there; an
     # arbitrary word such as ``Working foo (26s)`` remains ordinary prose.
     bridge = r"[\u25e6\u2022\u25aa\u25cf\u25c9\u25cb\u25a0\u2716\u00d7\u26a0\u274c\u2800-\u28ff\s]*"
-    if re.match(rf"^working\s*{bridge}\(\s*\d+[^)]*\)", candidate):
-        return True
+    return bool(re.match(rf"^working\s*{bridge}\(\s*\d+[^)]*\)", candidate))
+
+
+def _worked_for_status_line(line: str) -> bool:
+    """Return True for a current Worked for completion duration row."""
+    candidate = _status_candidate(line)
+    if not candidate:
+        return False
     worked_match = re.match(
         r"^worked\s+for\s+\d+(?:\.\d+)?\s*"
         r"(?:s|sec(?:ond)?s?|m|min(?:ute)?s?|h|hour?s?|d|day?s?|"
@@ -1415,21 +1421,11 @@ def _working_status_line(line: str) -> bool:
         or tail_after_decoration.startswith(RECOVERY_ERROR_GLYPHS)
     ):
         return True
-    return bool(
-        re.match(
-            r"^(?:compacting\s+context|\u6b63\u5728\u538b\u7f29\u4e0a\u4e0b\u6587)"
-            rf"\s*{bridge}(?:\([^)]*\))?(?:\s|$)",
-            candidate,
-        )
-    )
+    return False
 
 
 def _recovery_status_active(text: str) -> bool:
-    lines = _current_viewport_lines(text)
-    current_text = "\n".join(lines)
-    if _retry_progress(current_text) is not None:
-        return True
-    if _working_status_active(text):
+    if _working_status_active(text) or _worked_for_status_active(text):
         return True
     return _conversation_interrupted_active(text)
 
@@ -1466,7 +1462,7 @@ def _working_status_active(text: str) -> bool:
                 continue
             return True
 
-    # UIA can place a live Working/Compacting row just outside the cropped
+    # UIA can place a live Working row just outside the cropped
     # current viewport when a long transcript and the composer are exposed by
     # separate ranges.  The row is still authoritative if it has the exact
     # duration form, so make one conservative full-text pass before treating
@@ -1507,6 +1503,32 @@ def _working_status_active(text: str) -> bool:
             and indent > full_assistant_paragraph_indent
             and not stripped.startswith(("\u2022", "\u25e6"))
         ):
+            return True
+    return False
+
+
+def _worked_for_status_active(text: str) -> bool:
+    """Recognize a current Worked for completion row, including split ranges."""
+    lines = [line for line in _recovery_output_lines(text) if line.strip()]
+    assistant_paragraph_indent = None
+    for index, raw_line in enumerate(lines):
+        candidate = _status_candidate(raw_line)
+        joined = " ".join(
+            normalize_terminal_text(part) for part in lines[index:index + 5]
+        )
+        is_status = _worked_for_status_line(joined)
+        stripped = raw_line.lstrip()
+        indent = len(raw_line) - len(stripped)
+        if stripped.startswith(("•", "◦")) and not is_status:
+            assistant_paragraph_indent = indent
+        elif assistant_paragraph_indent is not None and indent <= assistant_paragraph_indent:
+            assistant_paragraph_indent = None
+        nested_in_prose = (
+            assistant_paragraph_indent is not None
+            and indent > assistant_paragraph_indent
+            and not stripped.startswith(("•", "◦"))
+        )
+        if candidate.startswith("worked for ") and is_status and not nested_in_prose:
             return True
     return False
 
@@ -1590,12 +1612,14 @@ def _unmasked_recovery_error_signature(text: str) -> str | None:
 def _recovery_state(text: str) -> tuple[str | None, bool, bool]:
     signature = _unmasked_recovery_error_signature(text)
     working_active = _working_status_active(text)
+    completion_active = _worked_for_status_active(text)
     status_active = _recovery_status_active(text)
     interrupted_active = _conversation_interrupted_active(text)
     # An explicit Conversation interrupted status is a user stop.  It wins
     # over every stale error, including a capacity line; only a live Working
     # duration can represent an active task.
-    if signature == "model-capacity" and not working_active and not interrupted_active:
+    if (signature == "model-capacity" and not working_active
+            and not completion_active and not interrupted_active):
         status_active = False
     return (signature, status_active, working_active)
 
@@ -1770,6 +1794,7 @@ class ErrorRecoveryTracker:
         self.owned_continue_prompt: str | None = None
         self.last_delivery_at: float | None = None
         self.cancellation_seen = False
+        self.completion_seen = False
         self.reconnecting_seen = False
         self.missing_snapshot_scans = 0
         self.incomplete_readback_scans = 0
@@ -1781,10 +1806,18 @@ class ErrorRecoveryTracker:
         return self.observe_error("error" if is_error else None)
 
     def observe_no_error(self) -> bool:
-        """Keep the episode latched until a normal status confirms recovery."""
-        if self.cancellation_seen:
+        """Keep a nonterminal error episode pending after its Working barrier."""
+        if self.cancellation_seen or self.completion_seen:
             return False
         if not self.working_seen:
+            return False
+        if (
+            self.latched_signature in CONTINUOUS_RECOVERY_SIGNATURES
+            and self.last_delivery_at is not None
+        ):
+            self.working_seen = False
+            self.semantic_retry_pending = True
+            self.continuation_checkpoint = None
             return False
         self.reset()
         return False
@@ -1796,6 +1829,7 @@ class ErrorRecoveryTracker:
         status_active: bool = False,
         suppressed_signature: str | None = None,
         working_active: bool = False,
+        completion_active: bool = False,
         cancellation_active: bool = False,
         now: float | None = None,
         continuation_checkpoint: tuple[str, bool] | None = None,
@@ -1821,6 +1855,15 @@ class ErrorRecoveryTracker:
                 # barrier even when no send happened yet; otherwise the stale
                 # error line would re-arm as soon as the status disappears.
                 self.cancellation_seen = True
+                self.completion_seen = False
+                self.working_seen = False
+                self.continuation_checkpoint = None
+                self.reconnecting_seen = False
+                if self.latched_signature is None:
+                    self.pending_signature = suppressed_signature
+                return False
+            if completion_active:
+                self.completion_seen = True
                 self.working_seen = False
                 self.continuation_checkpoint = None
                 self.reconnecting_seen = False
@@ -1828,10 +1871,13 @@ class ErrorRecoveryTracker:
                     self.pending_signature = suppressed_signature
                 return False
             if working_active:
-                # A fresh Working/Compacting status is the user's explicit
+                # A fresh Working status is the user's explicit
                 # resume point after ESC, even when no previous error was
                 # latched in this HWND.
                 self.cancellation_seen = False
+                # A new live task starts a fresh lifecycle after a completed
+                # one. Worked for itself remains a terminal stop barrier.
+                self.completion_seen = False
                 if (
                     suppressed_signature is None
                     and (
@@ -1845,7 +1891,7 @@ class ErrorRecoveryTracker:
                     self.reset()
                     return False
             if working_active:
-                # A live Working/Compacting row is a status barrier even when
+                # A live Working row is a status barrier even when
                 # the same viewport still contains an older capacity line.
                 # UIA can briefly drop the status row on the next scan; keep
                 # that barrier so the stale error cannot create a new send.
@@ -1868,6 +1914,21 @@ class ErrorRecoveryTracker:
             return False
 
         if signature is None:
+            if self.completion_seen:
+                return False
+            if self.semantic_retry_pending and (
+                self.latched_signature in CONTINUOUS_RECOVERY_SIGNATURES
+            ):
+                return False
+            if (
+                self.working_seen
+                and self.latched_signature in CONTINUOUS_RECOVERY_SIGNATURES
+                and self.last_delivery_at is not None
+            ):
+                self.working_seen = False
+                self.semantic_retry_pending = True
+                self.continuation_checkpoint = None
+                return False
             self.reset()
             return False
         if self.cancellation_seen:
@@ -1875,6 +1936,8 @@ class ErrorRecoveryTracker:
             # continuation merely because the stale error line remains after
             # the interruption marker scrolls away.  observe_no_error() or a
             # fresh terminal lifecycle clears this barrier.
+            return False
+        if self.completion_seen:
             return False
         if self.reconnecting_seen:
             self.reconnecting_seen = False
@@ -1890,34 +1953,35 @@ class ErrorRecoveryTracker:
                     and signature in CONTINUOUS_RECOVERY_SIGNATURES
                     and (signature == self.latched_signature
                          or self.continuation_checkpoint is not None)):
-                previous = self.continuation_checkpoint
-                if not (previous is not None and not previous[1]
-                        and continuation_checkpoint == (previous[0], True)
-                        and self.last_delivery_at is not None):
-                    return False
-                # The same submitted Continue now has a later terminal error.
-                # Resume paced retries without discarding the delivery time.
-                self.working_seen = False
-                self.semantic_retry_pending = True
-                self.continuation_checkpoint = None
+                # Working was the only normal in-progress barrier. Once it
+                # disappears, the retained error is pending again even when
+                # UIA could not expose a continuation checkpoint. Keep the
+                # last delivery time so retries remain paced.
+                if self.last_delivery_at is None:
+                    # The error was first observed while Working suppressed
+                    # input. Re-arm it as a first delivery after Working ends.
+                    self.reset()
+                else:
+                    self.working_seen = False
+                    self.semantic_retry_pending = True
+                    self.continuation_checkpoint = None
         if self.working_seen:
-            # Working confirms the previously latched occurrence. Keep
-            # suppressing that same stale line, but allow a genuinely new
-            # signature to start a fresh recovery edge in the same terminal
-            # window.  A stale copy of the same line never reactivates after
-            # Working; an authoritative clear is required first.
-            if signature == self.latched_signature or (
-                self.latched_signature is None
-                and signature == self.pending_signature
-            ):
+            # Once Working is gone, the prior error remains actionable under
+            # the status-based contract. A previously suppressed signature
+            # also becomes a first delivery if no Continue was sent yet.
+            if signature == self.latched_signature:
                 return False
-            self.working_seen = False
-            self.latched_signature = None
-            self.pending_signature = None
-            self.delivery_attempts = 0
-            self.delivery_pending = False
-            self.semantic_retry_pending = False
-            self.last_delivery_at = None
+            if self.latched_signature is None and signature == self.pending_signature:
+                self.working_seen = False
+                self.pending_signature = None
+            else:
+                self.working_seen = False
+                self.latched_signature = None
+                self.pending_signature = None
+                self.delivery_attempts = 0
+                self.delivery_pending = False
+                self.semantic_retry_pending = False
+                self.last_delivery_at = None
         if (self.latched_signature in CONTINUOUS_RECOVERY_SIGNATURES
                 and signature in CONTINUOUS_RECOVERY_SIGNATURES):
             # Capacity and account availability can alternate within one
@@ -1951,7 +2015,7 @@ class ErrorRecoveryTracker:
 
         if self.latched_signature is not None:
             # A changed error line is still part of the same visible failure
-            # episode until Working/Compacting proves that the task resumed.
+            # episode until Working proves that the task resumed.
             # Do not turn appended or reformatted server text into a second
             # automatic Continue message.
             return False
@@ -1965,6 +2029,7 @@ class ErrorRecoveryTracker:
         self.semantic_retry_pending = False
         self.last_delivery_at = None
         self.cancellation_seen = False
+        self.completion_seen = False
         self.reconnecting_seen = False
         self.missing_snapshot_scans = 0
         return True
@@ -2651,6 +2716,7 @@ def process_codex_recovery_snapshots(
     suppressed_signature: str | None = None
     status_active = False
     working_active = False
+    completion_active = False
     cancellation_active = False
     retry_progress: tuple[int, int] | None = None
     for snapshot in snapshots:
@@ -2661,6 +2727,7 @@ def process_codex_recovery_snapshots(
         if snapshot_status_active:
             status_active = True
             working_active = working_active or snapshot_working_active
+            completion_active = completion_active or _worked_for_status_active(text)
             retry_progress = retry_progress or _retry_progress(
                 "\n".join(_current_viewport_lines(text))
             )
@@ -2695,6 +2762,7 @@ def process_codex_recovery_snapshots(
             status_active=True,
             suppressed_signature=suppressed_signature,
             working_active=working_active,
+            completion_active=completion_active,
             cancellation_active=cancellation_active,
             retry_progress=retry_progress,
             continuation_checkpoint=_recovery_continuation_checkpoints([
@@ -2964,6 +3032,10 @@ def process_codex_recovery_snapshots_multi(
             _conversation_interrupted_active(str(snapshot.get("text", "")))
             for snapshot in window_snapshots
         )
+        completion_active = any(
+            _worked_for_status_active(str(snapshot.get("text", "")))
+            for snapshot in window_snapshots
+        )
         status_active = any(state[1] for state in snapshot_states)
         queued_active = any(_queued_submission_visible(str(snapshot.get("text", "")))
                             for snapshot in window_snapshots)
@@ -2998,6 +3070,7 @@ def process_codex_recovery_snapshots_multi(
                 status_active=True,
                 suppressed_signature=suppressed_signature,
                 working_active=working_active,
+                completion_active=completion_active,
                 cancellation_active=cancellation_active,
                 retry_progress=retry_progress,
                 continuation_checkpoint=_recovery_continuation_checkpoints([

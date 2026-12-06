@@ -52,19 +52,20 @@ class WorkingQueueTests(unittest.TestCase):
         self.assertEqual(self.scan(CAPACITY + "\n" + QUEUED + COMPOSER), [])
         self.sender.assert_not_called()
 
-    def test_queue_does_not_clear_a_working_barrier(self):
+    def test_queue_blocks_until_gone_then_visible_error_retries_without_working(self):
         self.scan(CAPACITY + COMPOSER)
         self.scan(CAPACITY + "\n" + WORKING + COMPOSER)
         self.scan(QUEUED + COMPOSER)
         self.clock.return_value = 10.0
-        self.assertEqual(self.scan(CAPACITY + COMPOSER), [])
-        self.sender.assert_called_once_with(901)
+        self.assertEqual(self.scan(CAPACITY + COMPOSER), [(901, "model-capacity", True)])
+        self.sender.assert_has_calls([unittest.mock.call(901), unittest.mock.call(901)])
 
-    def test_working_and_queue_together_preserve_the_previous_error_barrier(self):
+    def test_working_and_queue_stop_then_resume_after_both_disappear(self):
         for multiple in (False, True):
             with self.subTest(multiple=multiple):
                 self.trackers.clear()
                 self.sender.reset_mock()
+                self.clock.return_value = 0.0
                 tracker = self.module.ErrorRecoveryTracker()
                 def scan(text):
                     if multiple:
@@ -75,7 +76,7 @@ class WorkingQueueTests(unittest.TestCase):
                 scan(WORKING + "\n" + QUEUED + COMPOSER)
                 self.clock.return_value = 10.0
                 scan(CAPACITY + COMPOSER)
-                self.sender.assert_called_once_with(901)
+                self.sender.assert_has_calls([unittest.mock.call(901), unittest.mock.call(901)])
 
     def test_loop_rechecks_current_state_before_posting_continue(self):
         module = self.module

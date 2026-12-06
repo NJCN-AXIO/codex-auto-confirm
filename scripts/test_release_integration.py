@@ -25,7 +25,7 @@ def load_module():
 
 
 class ReleaseIntegrationTests(unittest.TestCase):
-    def test_503_retries_at_three_seconds_then_respects_working_barrier(self):
+    def test_503_retries_at_three_seconds_after_working_disappears(self):
         module = load_module()
         trackers = {}
         sender = Mock(return_value=True)
@@ -38,22 +38,27 @@ class ReleaseIntegrationTests(unittest.TestCase):
                 module.process_codex_recovery_snapshots_multi([error], trackers, sender)
             self.assertEqual(sender.call_count, count)
         working = {**error, "text": error["text"] + "\nWorking (12s • esc to interrupt)"}
-        module.process_codex_recovery_snapshots_multi([working], trackers, sender)
-        with patch.object(module.time, "monotonic", return_value=30.0):
+        with patch.object(module.time, "monotonic", return_value=7.0):
+            module.process_codex_recovery_snapshots_multi([working], trackers, sender)
+        with patch.object(module.time, "monotonic", return_value=8.9):
             module.process_codex_recovery_snapshots_multi([error], trackers, sender)
         self.assertEqual(sender.call_count, 3)
+        with patch.object(module.time, "monotonic", return_value=9.0):
+            module.process_codex_recovery_snapshots_multi([error], trackers, sender)
+        self.assertEqual(sender.call_count, 4)
 
     def test_auth_pool_draft_cannot_enable_retry_of_an_ordinary_503(self):
         module = load_module()
         text = "■ unexpected status 503 Service Unavailable\n› auth_unavailable"
         self.assertTrue(module._terminal_draft_visible(text))
 
-    def test_historical_auth_error_cannot_enable_retries_for_newer_errors(self):
+    def test_historical_auth_error_does_not_change_newer_error_retry_policy(self):
         for latest, signature in (("■ 429 Too Many Requests", "http-429"),
                                   ("■ a new provider failure", "visible-error")):
             with self.subTest(latest=latest):
                 module = load_module()
                 tracker = module.ErrorRecoveryTracker()
+                tracker.semantic_retry_seconds = 3.0
                 sender = Mock(return_value=True)
                 error = {
                     "class": "CASCADIA_HOSTING_WINDOW_CLASS", "hwnd": 927,
@@ -64,8 +69,14 @@ class ReleaseIntegrationTests(unittest.TestCase):
                                      (True, signature, True))
                 with patch.object(module.time, "monotonic", return_value=5.0):
                     self.assertEqual(module.process_codex_recovery_snapshots([error], tracker, sender),
+                                     (True, signature, True))
+                with patch.object(module.time, "monotonic", return_value=7.9):
+                    self.assertEqual(module.process_codex_recovery_snapshots([error], tracker, sender),
                                      (False, signature, None))
-                sender.assert_called_once_with(927)
+                with patch.object(module.time, "monotonic", return_value=8.0):
+                    self.assertEqual(module.process_codex_recovery_snapshots([error], tracker, sender),
+                                     (True, signature, True))
+                self.assertEqual(sender.call_count, 3)
 
     def test_explicit_language_uses_one_target_for_text_and_enter(self):
         module = load_module()

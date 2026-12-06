@@ -86,7 +86,6 @@ class TerminalTextStabilityTests(unittest.TestCase):
         module = load_module()
         for status in (
             "  Working (26s • esc to interrupt)",
-            "  Compacting context (26s • esc to interrupt)",
             "  Working\n    (26s • esc to interrupt)",
         ):
             with self.subTest(status=status):
@@ -147,10 +146,7 @@ class TerminalTextStabilityTests(unittest.TestCase):
 
     def test_indented_assistant_status_example_cannot_mask_real_error(self):
         module = load_module()
-        for status in (
-            "Working (26s • esc to interrupt)",
-            "Compacting context (26s • esc to interrupt)",
-        ):
+        for status in ("Working (26s • esc to interrupt)",):
             for error, signature in (
                 (CAPACITY_ERROR, "model-capacity"),
                 ("■ unexpected status 503 Service Unavailable", "http-503"),
@@ -201,10 +197,7 @@ class TerminalTextStabilityTests(unittest.TestCase):
 
     def test_live_status_after_old_error_still_suppresses_recovery(self):
         module = load_module()
-        for status in (
-            "Working (26s • esc to interrupt)",
-            "Compacting context (26s • esc to interrupt)",
-        ):
+        for status in ("Working (26s • esc to interrupt)",):
             with self.subTest(status=status):
                 text = (
                     f"{CAPACITY_ERROR}\n{status}\n"
@@ -226,8 +219,6 @@ class TerminalTextStabilityTests(unittest.TestCase):
             "⠴ Working (26s • esc to interrupt)",
             "Working (26s • esc to interrupt)",
             "◦ Working (26s • esc to interrupt)",
-            "Compacting context (26s • esc to interrupt)",
-            "• Compacting context (26s • esc to interrupt)",
         ):
             with self.subTest(status=status):
                 text = (

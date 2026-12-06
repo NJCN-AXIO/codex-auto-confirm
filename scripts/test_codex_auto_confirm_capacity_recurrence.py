@@ -1,4 +1,4 @@
-"""A new capacity failure after the posted continuation is a new retry edge."""
+"""Recovery resumes when Working disappears and stops on completion or ESC."""
 import unittest
 from unittest.mock import Mock, patch
 
@@ -85,50 +85,52 @@ class CapacityRecurrenceTests(unittest.TestCase):
         self.clock.return_value = 3
         self.assertEqual(self.scan(again), [(901, "http-503", True)])
 
-    def test_error_already_below_continue_when_working_does_not_rearm_on_row_loss(self):
+    def test_error_already_below_continue_retries_when_working_row_is_lost(self):
         self.scan(CAPACITY + COMPOSER)
         old = CAPACITY + CONTINUE + CAPACITY
         self.scan(old + "\n" + WORKING + COMPOSER)
         self.clock.return_value = 10
-        for _ in range(3):
-            self.assertEqual(self.scan(old + COMPOSER), [])
-        self.sender.assert_called_once_with(901)
+        self.assertEqual(self.scan(old + COMPOSER), [(901, "model-capacity", True)])
+        self.assertEqual(self.sender.call_count, 2)
 
-    def test_error_seen_during_working_stays_seen_when_uia_temporarily_omits_it(self):
+    def test_error_seen_during_working_retries_after_status_row_disappears(self):
         self.scan(CAPACITY + COMPOSER)
         old = CAPACITY + CONTINUE + CAPACITY
         self.scan(old + "\n" + WORKING + COMPOSER)
         self.scan(CAPACITY + CONTINUE + WORKING + COMPOSER)
         self.clock.return_value = 10
-        self.assertEqual(self.scan(old + COMPOSER), [])
-        self.sender.assert_called_once_with(901)
+        self.assertEqual(self.scan(old + COMPOSER), [(901, "model-capacity", True)])
+        self.assertEqual(self.sender.call_count, 2)
 
-    def test_different_continue_anchor_cannot_release_the_working_barrier(self):
+    def test_continue_anchor_does_not_suppress_after_working_disappears(self):
         self.scan(CAPACITY + COMPOSER)
         self.scan("• task A\n" + CAPACITY + CONTINUE + WORKING + COMPOSER)
         self.clock.return_value = 10
-        self.assertEqual(self.scan("• task B\n" + CAPACITY + CONTINUE + CAPACITY + COMPOSER), [])
-        self.sender.assert_called_once_with(901)
+        self.assertEqual(self.scan("• task B\n" + CAPACITY + CONTINUE + CAPACITY + COMPOSER),
+                         [(901, "model-capacity", True)])
+        self.assertEqual(self.sender.call_count, 2)
 
-    def test_changed_anchor_during_working_cannot_revalidate_when_original_returns(self):
+    def test_changed_anchor_does_not_suppress_after_working_disappears(self):
         self.scan(CAPACITY + COMPOSER)
         self.scan("• task A\n" + CAPACITY + CONTINUE + WORKING + COMPOSER)
         self.scan("• task B\n" + CAPACITY + CONTINUE + WORKING + COMPOSER)
         self.scan("• task A\n" + CAPACITY + CONTINUE + WORKING + COMPOSER)
         self.clock.return_value = 10
-        self.assertEqual(self.scan("• task A\n" + CAPACITY + CONTINUE + CAPACITY + COMPOSER), [])
-        self.sender.assert_called_once_with(901)
+        self.assertEqual(self.scan("• task A\n" + CAPACITY + CONTINUE + CAPACITY + COMPOSER),
+                         [(901, "model-capacity", True)])
+        self.assertEqual(self.sender.call_count, 2)
 
-    def test_working_only_sibling_cannot_borrow_a_stale_siblings_checkpoint(self):
+    def test_working_sibling_blocks_only_until_status_disappears(self):
         self.scan(CAPACITY + COMPOSER)
         snapshots = [frame(CAPACITY + CONTINUE + COMPOSER), frame(WORKING)]
         self.assertEqual(self.module.process_codex_recovery_snapshots_multi(
             snapshots, self.trackers, self.sender), [])
         self.clock.return_value = 10
-        self.assertEqual(self.scan(CAPACITY + CONTINUE + CAPACITY + COMPOSER), [])
-        self.sender.assert_called_once_with(901)
+        self.assertEqual(self.scan(CAPACITY + CONTINUE + CAPACITY + COMPOSER),
+                         [(901, "model-capacity", True)])
+        self.assertEqual(self.sender.call_count, 2)
 
-    def test_error_already_in_sibling_during_working_cannot_rearm_on_row_loss(self):
+    def test_error_already_in_sibling_retries_after_working_row_loss(self):
         for reverse in (False, True):
             with self.subTest(reverse=reverse):
                 self.trackers.clear()
@@ -142,8 +144,8 @@ class CapacityRecurrenceTests(unittest.TestCase):
                 self.assertEqual(self.module.process_codex_recovery_snapshots_multi(
                     snapshots, self.trackers, self.sender), [])
                 self.clock.return_value = 10
-                self.assertEqual(self.scan(old), [])
-                self.sender.assert_called_once_with(901)
+                self.assertEqual(self.scan(old), [(901, "model-capacity", True)])
+                self.assertEqual(self.sender.call_count, 2)
 
     def test_other_working_window_does_not_block_the_repeated_failure(self):
         self.scan(CAPACITY + COMPOSER)
@@ -156,24 +158,23 @@ class CapacityRecurrenceTests(unittest.TestCase):
             [(901, "model-capacity", True)])
         self.assertEqual([call.args[0] for call in self.sender.call_args_list], [901, 901])
 
-    def test_incomplete_preflight_cannot_spend_the_checkpoint(self):
+    def test_incomplete_preflight_does_not_spend_retry_or_status_barrier(self):
         self.scan(CAPACITY + COMPOSER)
         self.scan(CAPACITY + CONTINUE + WORKING + COMPOSER)
-        checkpoint = self.trackers[901].continuation_checkpoint
         self.clock.return_value = 3
         again = frame(CAPACITY + CONTINUE + CAPACITY + COMPOSER)
         self.assertEqual(self.module.process_codex_recovery_snapshots_multi(
             [again], self.trackers, self.sender, readback=lambda: []), [])
-        self.assertEqual(self.trackers[901].continuation_checkpoint, checkpoint)
         self.assertTrue(self.trackers[901].working_seen)
         self.assertEqual(self.scan(again["text"]), [(901, "model-capacity", True)])
 
-    def test_missing_working_checkpoint_does_not_release_stale_capacity(self):
+    def test_missing_checkpoint_does_not_block_after_working_disappears(self):
         self.scan(CAPACITY + COMPOSER)
         self.scan(CAPACITY + "\n" + WORKING + COMPOSER)
         self.clock.return_value = 10
-        self.assertEqual(self.scan(CAPACITY + CONTINUE + CAPACITY + COMPOSER), [])
-        self.sender.assert_called_once_with(901)
+        self.assertEqual(self.scan(CAPACITY + CONTINUE + CAPACITY + COMPOSER),
+                         [(901, "model-capacity", True)])
+        self.assertEqual(self.sender.call_count, 2)
 
     def test_worked_for_and_esc_do_not_create_a_live_working_checkpoint(self):
         for stop in ("Worked for 2m 3s", "■ Conversation interrupted - tell the model what to do differently."):
@@ -193,7 +194,8 @@ class CapacityRecurrenceTests(unittest.TestCase):
         again = CAPACITY + CONTINUE + CAPACITY
         self.assertEqual(self.scan(again + "\n• Messages to be submitted after next tool call" + COMPOSER), [])
         self.assertEqual(self.scan(again + "\n› unfinished draft"), [])
-        self.sender.assert_called_once_with(901)
+        self.assertEqual(self.scan(again + COMPOSER), [(901, "model-capacity", True)])
+        self.assertEqual(self.sender.call_count, 2)
 
     def test_existing_single_owner_can_recognize_the_same_new_failure(self):
         tracker = self.module.ErrorRecoveryTracker()

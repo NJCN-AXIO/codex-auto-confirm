@@ -373,11 +373,7 @@ class RecoveryStatusAndCancellationTests(unittest.TestCase):
     def test_capacity_retries_until_live_processing_readback_in_any_titled_window(self):
         mod = load_module()
         for title in ("店铺容量清单", "Windows Terminal", "PowerShell"):
-            for normal in (
-                "◦ Working (12s • esc to interrupt)",
-                "Compacting context (26s • esc to interrupt)",
-                "◦ Compacting context (26s • esc to interrupt)",
-            ):
+            for normal in ("◦ Working (12s • esc to interrupt)",):
                 with self.subTest(title=title, normal=normal):
                     tracker = mod.ErrorRecoveryTracker()
                     tracker.semantic_retry_seconds = 3.0
@@ -402,8 +398,8 @@ class RecoveryStatusAndCancellationTests(unittest.TestCase):
                             (False, None, None))
                     with patch.object(mod.time, "monotonic", return_value=20.0):
                         self.assertEqual(mod.process_codex_recovery_snapshots(
-                            [error], tracker, sender), (False, "model-capacity", None))
-                    self.assertEqual(calls, [930, 930, 930])
+                            [error], tracker, sender), (True, "model-capacity", True))
+                    self.assertEqual(calls, [930, 930, 930, 930])
 
     def test_capacity_retry_waits_while_a_draft_is_present(self):
         mod = load_module()
@@ -497,31 +493,33 @@ class RecoveryStatusAndCancellationTests(unittest.TestCase):
         )
         self.assertEqual(calls, [925])
 
-    def test_only_working_or_compacting_status_confirms_unknown_error_recovery(self):
-        mod = load_module()
-
-        for status in (
-            "Working (12s)",
-            "Compacting context (26s • esc to interrupt)",
-        ):
-            with self.subTest(status=status):
-                self.assertIsNone(
-                    mod.codex_recovery_error_signature(
-                        "OpenAI Codex\n"
-                        f"{status}\n"
-                        "■ Provider returned a new fatal condition"
-                    )
-                )
-
-    def test_chinese_compacting_context_is_a_normal_status(self):
+    def test_only_working_status_confirms_unknown_error_recovery(self):
         mod = load_module()
 
         self.assertIsNone(
             mod.codex_recovery_error_signature(
+                "OpenAI Codex\nWorking (12s)\n"
+                "■ Provider returned a new fatal condition"
+            )
+        )
+        self.assertEqual(
+            mod.codex_recovery_error_signature(
+                "OpenAI Codex\nCompacting context (26s • esc to interrupt)\n"
+                "■ Provider returned a new fatal condition"
+            ),
+            "visible-error",
+        )
+
+    def test_chinese_compacting_context_does_not_confirm_working(self):
+        mod = load_module()
+
+        self.assertEqual(
+            mod.codex_recovery_error_signature(
                 "OpenAI Codex\n"
                 "\u6b63\u5728\u538b\u7f29\u4e0a\u4e0b\u6587\n"
                 "■ Provider returned a new fatal condition"
-            )
+            ),
+            "visible-error",
         )
 
     def test_changed_error_does_not_start_a_second_edge_without_normal_status(self):
@@ -641,9 +639,9 @@ class RecoveryStatusAndCancellationTests(unittest.TestCase):
         )
         self.assertEqual(
             mod.process_codex_recovery_snapshots([error], tracker, sender),
-            (False, "http-429", None),
+            (True, "http-429", True),
         )
-        self.assertEqual(calls, [921, 921, 921])
+        self.assertEqual(calls, [921, 921, 921, 921])
 
     def test_error_does_not_rearm_from_ready_without_visible_working_status(self):
         mod = load_module()
@@ -1012,16 +1010,17 @@ class RecoveryStatusAndCancellationTests(unittest.TestCase):
             )
         )
 
-    def test_all_reconnecting_progress_attempts_mask_old_error_text(self):
+    def test_reconnecting_progress_does_not_mask_visible_error_text(self):
         mod = load_module()
 
         for attempt in range(1, 6):
             with self.subTest(attempt=attempt):
-                self.assertIsNone(
+                self.assertEqual(
                     mod.codex_recovery_error_signature(
                         f"OpenAI Codex\nReconnecting... {attempt}/5\n"
                         "■ unexpected status 503 Service Unavailable"
-                    )
+                    ),
+                    "http-503",
                 )
 
     def test_status_then_final_error_triggers_only_after_status_disappears(self):
@@ -1051,27 +1050,25 @@ class RecoveryStatusAndCancellationTests(unittest.TestCase):
             "text": "OpenAI Codex\n■ unexpected status 502 Bad Gateway",
         }
 
-        self.assertEqual(
-            mod.process_codex_recovery_snapshots([status_snapshot], tracker, sender),
-            (False, None, None),
-        )
-        self.assertEqual(
-            mod.process_codex_recovery_snapshots([reconnecting_snapshot], tracker, sender),
-            (False, None, None),
-        )
-        self.assertEqual(
-            mod.process_codex_recovery_snapshots([final_snapshot], tracker, sender),
-            (True, "http-502", True),
-        )
-        self.assertEqual(
-            mod.process_codex_recovery_snapshots([final_snapshot], tracker, sender),
-            (False, "http-502", None),
-        )
+        with patch.object(mod, "recovery_input_busy", return_value=False):
+            self.assertEqual(
+                mod.process_codex_recovery_snapshots([status_snapshot], tracker, sender),
+                (False, None, None),
+            )
+            self.assertEqual(
+                mod.process_codex_recovery_snapshots([reconnecting_snapshot], tracker, sender),
+                (True, "http-502", True),
+            )
+            self.assertEqual(
+                mod.process_codex_recovery_snapshots([final_snapshot], tracker, sender),
+                (False, "http-502", None),
+            )
         self.assertEqual(calls, [901])
 
-    def test_working_overlay_does_not_duplicate_a_latched_error(self):
+    def test_working_overlay_blocks_retry_only_while_working_is_visible(self):
         mod = load_module()
         tracker = mod.ErrorRecoveryTracker()
+        tracker.semantic_retry_seconds = 0.0
         calls = []
         sender = lambda hwnd: calls.append(hwnd) or True
         error = {
@@ -1095,24 +1092,6 @@ class RecoveryStatusAndCancellationTests(unittest.TestCase):
         self.assertEqual(
             mod.process_codex_recovery_snapshots([working_with_old_error], tracker, sender),
             (False, None, None),
-        )
-        self.assertEqual(
-            mod.process_codex_recovery_snapshots([error], tracker, sender),
-            (False, "http-504", None),
-        )
-        self.assertEqual(
-            mod.process_codex_recovery_snapshots(
-                [{**error, "text": "OpenAI Codex\nReady"}], tracker, sender
-            ),
-            (False, None, None),
-        )
-        self.assertEqual(
-            mod.process_codex_recovery_snapshots([error], tracker, sender),
-            (False, "http-504", None),
-        )
-        mod.process_codex_recovery_snapshots(
-            [{**error, "text": "› Ask Codex to do anything\n82% context left · ? for shortcuts"}],
-            tracker, sender,
         )
         self.assertEqual(
             mod.process_codex_recovery_snapshots([error], tracker, sender),
@@ -1439,9 +1418,10 @@ class TerminalReaderTests(unittest.TestCase):
 
 
 class RecoveryLoopTests(unittest.TestCase):
-    def test_process_recovery_sends_once_then_rearms_after_clear(self):
+    def test_process_recovery_resumes_same_error_after_working_disappears(self):
         mod = load_module()
         tracker = mod.ErrorRecoveryTracker()
+        tracker.semantic_retry_seconds = 3.0
         calls = []
         snapshot = {
             "class": "CASCADIA_HOSTING_WINDOW_CLASS",
@@ -1456,30 +1436,26 @@ class RecoveryLoopTests(unittest.TestCase):
         }
         sender = lambda hwnd: calls.append(hwnd) or True
 
-        self.assertEqual(
-            mod.process_codex_recovery_snapshots([snapshot], tracker, sender),
-            (True, "http-502", True),
-        )
-        self.assertEqual(
-            mod.process_codex_recovery_snapshots([working], tracker, sender),
-            (False, None, None),
-        )
-        self.assertEqual(
-            mod.process_codex_recovery_snapshots([], tracker, sender),
-            (False, None, None),
-        )
-        self.assertEqual(
-            mod.process_codex_recovery_snapshots([snapshot], tracker, sender),
-            (False, "http-502", None),
-        )
-        mod.process_codex_recovery_snapshots(
-            [{**snapshot, "text": "› Ask Codex to do anything\n82% context left · ? for shortcuts"}],
-            tracker, sender,
-        )
-        self.assertEqual(
-            mod.process_codex_recovery_snapshots([snapshot], tracker, sender),
-            (True, "http-502", True),
-        )
+        with patch.object(mod.time, "monotonic", side_effect=(0.0, 0.0)):
+            self.assertEqual(
+                mod.process_codex_recovery_snapshots([snapshot], tracker, sender),
+                (True, "http-502", True),
+            )
+        with patch.object(mod.time, "monotonic", return_value=1.0):
+            self.assertEqual(
+                mod.process_codex_recovery_snapshots([working], tracker, sender),
+                (False, None, None),
+            )
+        with patch.object(mod.time, "monotonic", return_value=2.9):
+            self.assertEqual(
+                mod.process_codex_recovery_snapshots([snapshot], tracker, sender),
+                (False, "http-502", None),
+            )
+        with patch.object(mod.time, "monotonic", return_value=3.0):
+            self.assertEqual(
+                mod.process_codex_recovery_snapshots([snapshot], tracker, sender),
+                (True, "http-502", True),
+            )
         self.assertEqual(calls, [777, 777])
 
     def test_process_recovery_keeps_latch_on_unknown_read(self):
@@ -1542,6 +1518,7 @@ class RetryStabilityTests(unittest.TestCase):
     def test_error_stays_latched_until_working_then_clears(self):
         mod = load_module()
         tracker = mod.ErrorRecoveryTracker()
+        tracker.semantic_retry_seconds = 3.0
         calls = []
         snapshot = {
             "class": "CASCADIA_HOSTING_WINDOW_CLASS",
@@ -1558,7 +1535,7 @@ class RetryStabilityTests(unittest.TestCase):
         }
         sender = lambda hwnd: calls.append(hwnd) or True
 
-        with patch.object(mod.time, "monotonic", return_value=0.0):
+        with patch.object(mod.time, "monotonic", side_effect=(0.0, 0.0)):
             self.assertEqual(
                 mod.process_codex_recovery_snapshots([snapshot], tracker, sender),
                 (True, "http-503", True),
@@ -1569,15 +1546,17 @@ class RetryStabilityTests(unittest.TestCase):
             )
         self.assertEqual(calls, [890])
 
-        self.assertEqual(
-            mod.process_codex_recovery_snapshots([working_snapshot], tracker, sender),
-            (False, None, None),
-        )
-        self.assertEqual(
-            mod.process_codex_recovery_snapshots([snapshot], tracker, sender),
-            (False, "http-503", None),
-        )
-        self.assertEqual(calls, [890])
+        with patch.object(mod.time, "monotonic", return_value=1.0):
+            self.assertEqual(
+                mod.process_codex_recovery_snapshots([working_snapshot], tracker, sender),
+                (False, None, None),
+            )
+        with patch.object(mod.time, "monotonic", return_value=3.0):
+            self.assertEqual(
+                mod.process_codex_recovery_snapshots([snapshot], tracker, sender),
+                (True, "http-503", True),
+            )
+        self.assertEqual(calls, [890, 890])
 
 
 class ContinueDeliveryTests(unittest.TestCase):

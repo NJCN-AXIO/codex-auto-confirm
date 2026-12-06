@@ -68,10 +68,10 @@ class SnapshotFreshnessTests(unittest.TestCase):
                 reader.poll(), self.trackers, self.sender), [(901, "model-capacity", True)])
         self.scan(CAPACITY + "\n" + WORKING)
         self.clock.return_value = 20.0
-        self.assertEqual(self.scan(CAPACITY), [])
-        self.assertEqual(self.sender.call_count, 3)
+        self.assertEqual(self.scan(CAPACITY), [(901, "model-capacity", True)])
+        self.assertEqual(self.sender.call_count, 4)
 
-    def test_partial_nonerror_redraw_cannot_clear_working_barrier(self):
+    def test_partial_nonerror_redraw_does_not_suppress_visible_error_after_working(self):
         for partial in ("diff --git a/task.py b/task.py\n+ print(result)",
                         "OpenAI Codex", "Ready"):
             with self.subTest(partial=partial):
@@ -81,8 +81,8 @@ class SnapshotFreshnessTests(unittest.TestCase):
                 self.scan(CAPACITY + "\n" + WORKING)
                 self.scan(partial)
                 self.clock.return_value += 10.0
-                self.assertEqual(self.scan(CAPACITY), [])
-                self.sender.assert_called_once_with(901)
+                self.assertEqual(self.scan(CAPACITY), [(901, "model-capacity", True)])
+                self.assertEqual(self.sender.call_count, 2)
 
     def test_real_idle_composer_can_clear_working_barrier(self):
         self.scan(CAPACITY)
