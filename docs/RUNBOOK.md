@@ -1,5 +1,9 @@
 # Runbook — Codex Auto Confirm
 
+## v1.4.0: continuous recovery owner
+
+Capacity and HTTP 503 continuations remain pending until fresh error evidence and authoritative Working/Compacting readback. Existing approval, draft, input, pane and delivery guards remain in force. Reader diagnostics stay bounded and frozen runtime files use `%APPDATA%\codex-auto-confirm`; raw journals and machine-specific captures remain private.
+
 ## v1.3.5: clipped command scope with shortcut
 
 A captured pair of different approvals had no `$ command` body, but each had

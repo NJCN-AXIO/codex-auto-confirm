@@ -30,7 +30,12 @@ Draft text, recent typing, an explicit interruption, or an ambiguous pane blocks
 > only run the CLI flow end-to-end; the desktop path is included as-is and is
 > community-tested at best.
 
-## v1.3.5 / 本次更新
+## v1.4.0 / 本次更新
+
+- Keeps continuous capacity/503 recovery active until authoritative processing readback.
+- Preserves public frozen, language-override, APPDATA diagnostics and portable-launcher contracts.
+- 持续错误恢复等待权威读回，同时保留冻结版、语言覆盖、APPDATA 日志和便携启动契约。
+
 
 - Recognizes the exact `(p)` shortcut after a complete command-scope option,
   so consecutive clipped approvals retain distinct request identities.

@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.4.0] - 2026-12-06
+
+### Fixed / 修复
+
+- Keep owned capacity and HTTP 503 continuations pending until fresh processing readback while retaining draft, input and delivery guards.
+- Preserve public packaging and runtime log boundaries while publishing the current recovery owner and regressions.
+- 修复持续错误续接过早停止，保留公开打包与运行日志边界。
+
 ## [1.3.5] - 2026-10-26
 
 ### Fixed / 修复

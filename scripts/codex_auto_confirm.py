@@ -9,12 +9,13 @@ current error snapshot. Window titles alone never authorize an Enter keypress.
 
 from __future__ import annotations
 
-__version__ = "1.3.5"
+__version__ = "1.4.0"
 
 import copy
 import ctypes
 import hashlib
 import json
+import logging.handlers
 import os
 import queue
 import re
@@ -34,6 +35,58 @@ if sys.platform == "win32":
 
 user32 = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32
+# HWND-returning APIs must stay pointer-sized on 64-bit Windows.  Leaving
+# ctypes' default c_int return type here can truncate a live terminal handle
+# before target resolution or foreground checks compare it.
+user32.GetForegroundWindow.restype = wintypes.HWND
+user32.GetWindow.restype = wintypes.HWND
+user32.GetWindow.argtypes = (wintypes.HWND, wintypes.UINT)
+user32.GetParent.restype = wintypes.HWND
+user32.GetParent.argtypes = (wintypes.HWND,)
+user32.GetWindowTextLengthW.restype = wintypes.INT
+user32.GetWindowTextLengthW.argtypes = (wintypes.HWND,)
+user32.GetWindowTextW.restype = wintypes.INT
+user32.GetWindowTextW.argtypes = (wintypes.HWND, wintypes.LPWSTR, wintypes.INT)
+user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+user32.GetWindowThreadProcessId.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.DWORD))
+user32.IsWindowVisible.restype = wintypes.BOOL
+user32.IsWindowVisible.argtypes = (wintypes.HWND,)
+user32.IsWindow.restype = wintypes.BOOL
+user32.IsWindow.argtypes = (wintypes.HWND,)
+user32.GetClassNameW.restype = wintypes.INT
+user32.GetClassNameW.argtypes = (wintypes.HWND, wintypes.LPWSTR, wintypes.INT)
+WINDOW_ENUM_PROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+user32.EnumWindows.restype = wintypes.BOOL
+user32.EnumWindows.argtypes = (WINDOW_ENUM_PROC, wintypes.LPARAM)
+user32.EnumChildWindows.restype = wintypes.BOOL
+user32.EnumChildWindows.argtypes = (wintypes.HWND, WINDOW_ENUM_PROC, wintypes.LPARAM)
+user32.PostMessageW.restype = wintypes.BOOL
+user32.PostMessageW.argtypes = (
+    wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM,
+)
+user32.PeekMessageW.restype = wintypes.BOOL
+user32.PeekMessageW.argtypes = (
+    ctypes.c_void_p, wintypes.HWND, wintypes.UINT, wintypes.UINT, wintypes.UINT,
+)
+user32.AttachThreadInput.restype = wintypes.BOOL
+user32.AttachThreadInput.argtypes = (wintypes.DWORD, wintypes.DWORD, wintypes.BOOL)
+# Win32 HANDLEs are pointer-sized.  ctypes defaults undeclared return values
+# to c_int, which truncates CreateMutexW handles on 64-bit Python and can make
+# the singleton guard fail to release or distinguish an existing owner.
+kernel32.CreateMutexW.restype = wintypes.HANDLE
+kernel32.CreateMutexW.argtypes = (wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR)
+kernel32.CloseHandle.restype = wintypes.BOOL
+kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+kernel32.GetLastError.restype = wintypes.DWORD
+kernel32.OpenProcess.restype = wintypes.HANDLE
+kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+kernel32.QueryFullProcessImageNameW.argtypes = (
+    wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR,
+    ctypes.POINTER(wintypes.DWORD),
+)
+kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+kernel32.GetTickCount.restype = wintypes.DWORD
 
 TARGET_TITLE = os.environ.get("CODEX_AUTO_CONFIRM_TITLE", "codex").lower()
 ACTION_REQUIRED_TITLE = os.environ.get("CODEX_AUTO_CONFIRM_ACTION_TITLE", "Action Required").lower()
@@ -49,6 +102,10 @@ RECOVERY_POLL_SECONDS = max(
 RECOVERY_SCAN_TIMEOUT_SECONDS = max(
     0.5,
     float(os.environ.get("CODEX_AUTO_CONFIRM_SCAN_TIMEOUT_SECONDS", "1.5")),
+)
+RECOVERY_HELPER_STARTUP_TIMEOUT_SECONDS = max(
+    RECOVERY_SCAN_TIMEOUT_SECONDS,
+    float(os.environ.get("CODEX_AUTO_CONFIRM_HELPER_STARTUP_TIMEOUT_SECONDS", "5.0")),
 )
 RECOVERY_SNAPSHOT_MAX_AGE_SECONDS = max(
     0.1,
@@ -94,10 +151,10 @@ DESKTOP_POLL_SECONDS = max(
 CONTINUOUS_RECOVERY_SIGNATURES = frozenset(("model-capacity", "http-503"))
 RECOVERY_RETRY_SECONDS = None
 AUTO_CONTINUE_MESSAGE = "\u7ee7\u7eed\uff01"
-TERMINAL_PROMPT_MARKERS = ("›", "»", ">")
 RECOVERY_TEXT_ZH = AUTO_CONTINUE_MESSAGE
 RECOVERY_TEXT_EN = "continue"
 CONFIGURED_RECOVERY_TEXT = os.environ.get("CODEX_AUTO_CONFIRM_RECOVERY_TEXT") or None
+TERMINAL_PROMPT_MARKERS = ("›", "»", ">")
 if getattr(sys, "frozen", False):
     UIA_HELPER_SCRIPT_PATH = os.path.join(
         getattr(sys, "_MEIPASS", os.path.dirname(sys.executable)),
@@ -306,60 +363,136 @@ def eligible_codex_snapshot(snapshot: dict) -> bool:
     )
 
 
-def _mcp_tool_form(text: str) -> dict | None:
-    """Recognize a current MCP form; incomplete/unsafe forms only veto input."""
+def _confirmation_footer(line: str) -> bool:
+    """Recognize submit/cancel controls rather than a sentence about Enter."""
+    line = normalize_visible_text(line).rstrip('.。')
+    return bool(re.fullmatch(
+        r"(?:press\s+)?(?:enter|return|↵|⏎)\s+(?:to\s+)?"
+        r"(?:submit|confirm|continue|proceed|accept)\s*(?:or|[|·•,/;，、—-])?\s*"
+        r"esc(?:ape)?\s+(?:to\s+)?(?:cancel|back|dismiss)", line)
+        or re.fullmatch(r"(?:按)?(?:回车|enter)\s*(?:键)?\s*(?:确认|提交|继续)"
+                        r"\s*[,，/|·、]?\s*(?:esc(?:ape)?|退出键)\s*(?:取消|返回)", line))
+
+
+def _confirmation_option_label(option: str) -> str:
+    # Scope words belong to the choice even when a renderer inserts columns.
+    if re.search(r"\b(?:always|forever|permanent\w*|session|remember|future)\b"
+                 r"|(?:don't|do not) ask again|始终|永久|会话|不再询问|记住"
+                 r"|\bfor (?:(?:this|the|all|entire|whole)\s+)*"
+                 r"(?:workspace|project|directory|repository|commands|files|tools)\b",
+                 normalize_visible_text(option)):
+        return ""
+    label = re.split(r"[ \t]{2,}|\t", option.strip().splitlines()[0], maxsplit=1)[0]
+    label = re.sub(r"\s*[([](?:[a-z]|enter|return)[)\]]$", "", label, flags=re.IGNORECASE)
+    return normalize_visible_text(label).rstrip('.。')
+
+
+def _confirmation_menu_parts(text: str) -> dict | None:
+    """Pure candidate extraction; never call input/status/approval owners here."""
     text = text or ""
-    fields = list(re.finditer(r"(?im)^[ \t]*Field\s+(\d+)\s*/\s*(\d+)[ \t]*\r?$", text))
-    if not fields:
+    fields = list(re.finditer(
+        r"(?im)^[ \t]*(?:Field|字段)\s*(\d+)\s*/\s*(\d+)([^\r\n]*)\r?$", text))
+    headings = list(re.finditer(
+        r"(?im)^[ \t]*(?:allow\b|approve\b|confirm\b|proceed\b|continue\b|"
+        r"would you\b|do you\b|are you\b|permission\b|authorize\b|grant\b|"
+        r"是否|允许|确认|批准|继续|授权|执行)[^\r\n]*[?？][ \t]*\r?$", text))
+    field, heading = fields[-1] if fields else None, headings[-1] if headings else None
+    if field and heading and heading.start() > field.end() and text[field.end():heading.start()].strip():
+        field = None  # An old field cannot constrain a later independent menu.
+    if not field and not heading:
         return None
-    field = fields[-1]
-    prefix = text[:field.start()]
-    # Reuse native output ownership without losing the raw selection marker.
-    if len(_recovery_output_lines(text[:field.end()], status_area_only=False)) <= len(
-        _recovery_output_lines(prefix, status_area_only=False)
-    ):
-        return None
-    # The shorter prefix reuses the existing draft/menu ownership rules. A
-    # numbered composer is still a draft; an actual preceding menu is not.
-    if _terminal_draft_visible(prefix):
-        return None
-    body = text[field.end():]
-    heading = re.match(r'\s*Allow the\s+([\w.-]+)\s+MCP server to run\b', body, re.IGNORECASE)
-    if not heading:
-        return None
-    body = re.sub(r"(?m)^([ \t]*[›»>]?[ \t]*\d+[.)])[ \t]*\r?\n[ \t]*(?=(?:Allow|Always allow|Cancel)\b)",
+    start = field.start() if field else heading.start()
+    offset = field.end() if field else heading.start()
+    body = text[offset:]
+    legacy = not field and normalize_visible_text(heading.group()) in APPROVAL_HEADINGS
+    body = re.sub(r"(?m)^([ \t]*[›»>]?[ \t]*\d+[.)])[ \t]*\r?\n[ \t]*(?=[A-Za-z\u4e00-\u9fff])",
                   r"\1 ", body)
     options = list(re.finditer(r"(?m)^[ \t]*([›»>]?)[ \t]*(\d+)[.)][ \t]+([^\r\n]+)", body))
-    footer = re.search(r"(?im)^[ \t]*enter to submit\s+esc to cancel[ \t]*\r?$", body)
-    after_options = body[options[-1].end():] if options else body[heading.end():]
-    # A newer composer or status makes this an old form, never an approval.
+    footers = [row for row in re.finditer(r"(?m)^[^\r\n]+", body) if _confirmation_footer(row.group())]
+    footer = footers[-1] if footers else None
+    # Keep legacy heading/options-only controls and their command identity.
+    if legacy and (not footer or any(
+            o.group(1) and any(normalize_visible_text(o.group(3)).startswith(token)
+                               for token in APPROVAL_ONCE_OPTIONS) for o in options)):
+        return None
+    after_options = body[options[-1].end():] if options else body
     if any(row.lstrip().startswith(TERMINAL_PROMPT_MARKERS) for row in after_options.splitlines()):
         return None
-    if _recovery_status_active(after_options) or (footer and body[footer.end():].strip()):
+    if footer and body[footer.end():].strip():
         return None
-    result = {"once": False, "request_key": None}
-    complete_heading = re.match(r'\s*Allow the\s+([\w.-]+)\s+MCP server to run\s+tool\s*["`]([\w.-]+)["`]\s*\?',
-                                body, re.IGNORECASE)
-    if (field.groups() != ('1', '1') or not complete_heading or not footer or len(options) != 4
-            or [o.group(2) for o in options] != ['1', '2', '3', '4']
+    question = body[:options[0].start()] if options else body
+    question_end = re.search(r"[?？]", question)
+    result = dict(once=False, request_key=None, start=start,
+                  heading_end=offset + (question_end.end() if question_end else len(question)),
+                  after_options=after_options)
+    heading_text = normalize_visible_text(question[:question_end.end()]) if question_end else ""
+    intent = re.match(
+        r"(?:allow|approve|confirm|proceed|continue|permission|authorize|grant)\b"
+        r"|(?:would|do) you (?:like|want) to (?:allow|approve|confirm|proceed|continue|grant|run)\b"
+        r"|would you like to (?:make|send)\b"
+        r"|are you sure\b|(?:是否)?(?:允许|确认|批准|继续|授权|执行)", heading_text)
+    questionnaire = re.search(r"\b(?:which|what|prefer\w*|choose|select|or)\b|哪|选择|偏好", heading_text)
+    internal_draft = any(row.lstrip().startswith(TERMINAL_PROMPT_MARKERS)
+                         and not re.match(r"^[ \t]*[›»>]\s*\d+[.)]\s+", row)
+                         for row in body.splitlines())
+    if (not intent or questionnaire or internal_draft or not question_end or not footer or len(options) < 2
+            or [int(o.group(2)) for o in options] != list(range(1, len(options) + 1))
             or options[-1].end() >= footer.start()):
         return result
-    labels = [('allow', 'run the tool and continue'),
-              ('allow for this session', 'run the tool and remember this choice for this session.'),
-              ('always allow', 'run the tool and remember this choice for future tool calls.'),
-              ('cancel', 'cancel this tool call')]
-    if any(normalize_visible_text(option.group(3)) not in (label, label + ' ' + description)
-           for option, (label, description) in zip(options, labels, strict=True)):
+    if field and (field.group(1, 2) != ('1', '1') or not re.fullmatch(
+            r"[ \t]*(?:\([^\r\n]*\)|\[[^\r\n]*\])?[ \t]*", field.group(3))):
         return result
-    selected = [o.group(2) for o in options if o.group(1)]
-    if selected != ['1']:
+    selected = [o for o in options if o.group(1)]
+    if len(selected) != 1:
         return result
-    # Preserve parameter case and string whitespace; UIA has no request IDs.
-    arguments = body[complete_heading.end():options[0].start()].strip('\r\n')
+    selected_index = options.index(selected[0])
+    selected_end = options[selected_index + 1].start() if selected_index + 1 < len(options) else footer.start()
+    positive = _confirmation_option_label(selected[0].group(3) + body[selected[0].end():selected_end])
+    if positive not in ("allow", "allow once", "allow this time", "approve", "approve once",
+                        "yes", "yes, proceed", "yes, just this once", "confirm", "continue",
+                        "proceed", "ok", "accept", "允许", "允许一次", "仅允许一次",
+                        "确认", "确定", "同意", "批准", "继续", "是"):
+        return result
+    if not any(re.match(r"^(?:no\b|deny\b|cancel\b|decline\b|back\b|拒绝|取消|返回|否)",
+                        normalize_visible_text(o.group(3))) for o in options if o is not selected[0]):
+        return result
+    # A field asking for an answer is not approval just because Continue exists.
+    result['once'] = True
+    arguments = body[question_end.end():options[0].start()].strip('\r\n')
     arguments = '\n'.join(row.rstrip() for row in arguments.splitlines()).strip('\r\n')
-    result.update(once=True, request_key='mcp-tool\n' + complete_heading.group(1) + '\n'
-                  + complete_heading.group(2) + '\n' + arguments)
+    complete_heading = re.match(r'\s*Allow the\s+([\w.-]+)\s+MCP server to run\s+tool\s*["`]([\w.-]+)["`]\s*\?',
+                                body, re.IGNORECASE)
+    if complete_heading:
+        result['request_key'] = ('mcp-tool\n' + complete_heading.group(1) + '\n'
+                                 + complete_heading.group(2) + '\n' + arguments)
+    else:
+        # Explicit request IDs survive independently missing display ranges.
+        # A target/path alone cannot distinguish two operations on that target.
+        request = re.search(r"(?im)^\s*request(?: id)?\s*[:=][ \t]*(\S[^\r\n]*)", arguments)
+        command = re.search(r"(?im)^\s*(?:\$ |command\s*[:=][ \t]*)(\S[^\r\n]*)", arguments)
+        if request:
+            result['request_key'] = 'confirmation-id\n' + request.group(1).rstrip()
+        elif command:
+            result['request_key'] = 'confirmation-command\n' + command.group(1).rstrip()
     return result
+
+
+def _mcp_tool_form(text: str) -> dict | None:
+    """Shared structured confirmation owner; retained name for existing probes."""
+    form = _confirmation_menu_parts(text)
+    if form is None:
+        return None
+    prefix = text[:form['start']]
+    # Ownership checks only recurse on a strictly shorter prefix.
+    previous_output = _recovery_output_lines(prefix, status_area_only=False)
+    current_output = _recovery_output_lines(text, status_area_only=False)
+    heading_line = text[form['start']:].splitlines()[0]
+    if (_terminal_draft_visible(prefix) or len(current_output) <= len(previous_output)
+            or current_output[len(previous_output)] != heading_line):
+        return None
+    if _recovery_status_active(form['after_options']):
+        return None
+    return form
 
 
 def _selected_approval_option(text: str) -> str | None:
@@ -496,6 +629,84 @@ def action_required_options_visible(text: str) -> bool:
     return has_once and has_deny
 
 
+_reader_diagnostic_queue = None
+
+
+def _write_reader_diagnostics(events, path) -> None:
+    """Only this daemon touches telemetry files; never block a reader on disk."""
+    handler = None
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        handler = logging.handlers.RotatingFileHandler(
+            path, maxBytes=2 * 1024 * 1024, backupCount=2, encoding="utf-8"
+        )
+        handler.handleError = lambda record: None
+        while True:
+            payload = events.get()
+            if payload is None:
+                return
+            handler.emit(logging.makeLogRecord({"msg": json.dumps(payload, separators=(",", ":"))}))
+    except Exception:
+        # Missing/unwritable telemetry must not affect monitor liveness.
+        return
+    finally:
+        if handler is not None:
+            try:
+                handler.close()
+            except Exception:
+                pass
+
+
+def _record_reader_diagnostic(event, *, reader=None, process=None,
+                              scan_sent_at=None, snapshots=None, raw=None, reason=None) -> None:
+    """Nonblocking, metadata-only observation; its return value owns no policy."""
+    try:
+        events = _reader_diagnostic_queue
+        if events is None:
+            return
+        now = time.monotonic()
+        helper = process if process is not None else getattr(reader, "_process", None)
+        helper_pid = getattr(helper, "pid", None)
+        payload = {"event": event, "time_ns": time.time_ns(), "monotonic": now,
+                   "pid": os.getpid(), "reader_id": id(reader) if reader is not None else None,
+                   "helper_pid": helper_pid if isinstance(helper_pid, int) else None}
+        if scan_sent_at is not None:
+            payload["scan_age_seconds"] = now - scan_sent_at
+            payload["scan_sent_at"] = scan_sent_at
+        if isinstance(snapshots, list):
+            payload["snapshot_count"] = len(snapshots)
+            payload["hwnds"] = sorted({item["hwnd"] for item in snapshots
+                if isinstance(item, dict) and isinstance(item.get("hwnd"), int)})[:64]
+        if isinstance(raw, str):
+            payload["response_chars"] = len(raw)
+        if reason is not None:
+            payload["reason"] = str(reason)[:128]
+        if event == "diagnostics_started":
+            payload.update(max_age_seconds=RECOVERY_SNAPSHOT_MAX_AGE_SECONDS,
+                           scan_timeout_seconds=RECOVERY_SCAN_TIMEOUT_SECONDS,
+                           startup_timeout_seconds=RECOVERY_HELPER_STARTUP_TIMEOUT_SECONDS)
+        events.put_nowait(payload)
+    except Exception:
+        # Includes queue saturation: losing diagnostics is safer than delaying
+        # UI observation or changing an existing return value.
+        pass
+
+
+def _start_reader_diagnostics() -> None:
+    global _reader_diagnostic_queue
+    if _reader_diagnostic_queue is not None:
+        return
+    try:
+        events = queue.Queue(maxsize=256)
+        path = os.path.join(_runtime_log_dir(), "codex-reader-diagnostics.jsonl")
+        threading.Thread(target=_write_reader_diagnostics, args=(events, path),
+                         name="CodexReaderDiagnostics", daemon=True).start()
+        _reader_diagnostic_queue = events
+        _record_reader_diagnostic("diagnostics_started")
+    except Exception:
+        _reader_diagnostic_queue = None
+
+
 class CodexTerminalReader:
     def __init__(
         self,
@@ -516,6 +727,7 @@ class CodexTerminalReader:
         self._start_process()
 
     def _note_helper_failure(self, reason: str) -> None:
+        _record_reader_diagnostic("helper_failure", reader=self, reason=reason)
         self._helper_failures = getattr(self, "_helper_failures", 0) + 1
         if self._helper_failures == 1:
             print(f"  UIA helper unhealthy: {reason}; recovering", flush=True)
@@ -562,6 +774,10 @@ class CodexTerminalReader:
             )
             return False
         self._process = process
+        # PowerShell loads UIA assemblies before it can consume the first scan.
+        # Give only that initialization a separate wait budget; snapshot age
+        # and pre-delivery freshness remain unchanged.
+        self._helper_warming_up = True
         self._scan_in_flight = False
         self._scan_sent_at = None
         self._reader_thread = threading.Thread(
@@ -633,11 +849,13 @@ class CodexTerminalReader:
             return
         try:
             for line in process.stdout:
+                _record_reader_diagnostic("response_received", reader=self, process=process, raw=line)
                 while True:
                     try:
                         responses.put_nowait(line)
                         break
                     except queue.Full:
+                        _record_reader_diagnostic("response_queue_replaced", reader=self, process=process)
                         try:
                             responses.get_nowait()
                         except queue.Empty:
@@ -672,11 +890,15 @@ class CodexTerminalReader:
         if scan_in_flight:
             if not self._responses.empty():
                 return False
+            timeout = (RECOVERY_HELPER_STARTUP_TIMEOUT_SECONDS
+                       if getattr(self, "_helper_warming_up", False)
+                       else RECOVERY_SCAN_TIMEOUT_SECONDS)
             if (
                 scan_sent_at is None
-                or now - scan_sent_at < RECOVERY_SCAN_TIMEOUT_SECONDS
+                or now - scan_sent_at < timeout
             ):
                 return False
+            _record_reader_diagnostic("scan_timeout", reader=self, scan_sent_at=scan_sent_at)
             while True:
                 try:
                     self._responses.get_nowait()
@@ -688,10 +910,14 @@ class CodexTerminalReader:
             if process is None or process.stdin is None:
                 return False
         try:
+            # Retiring/replacing a helper can take time. The new request must
+            # not inherit that age, but pipe-write latency still counts.
+            now = time.monotonic()
             process.stdin.write("scan\n")
             process.stdin.flush()
             self._scan_in_flight = True
             self._scan_sent_at = now
+            _record_reader_diagnostic("scan_requested", reader=self, scan_sent_at=now)
             return True
         except (OSError, ValueError) as exc:
             self._scan_in_flight = False
@@ -714,8 +940,12 @@ class CodexTerminalReader:
             return None
         parsed = parse_uia_snapshots(latest)
         if parsed is None:
+            _record_reader_diagnostic("invalid_response", reader=self, scan_sent_at=scan_sent_at, raw=latest)
             self.restart(force=True, reason="invalid snapshot response")
         else:
+            # Even an empty or stale valid reply proves initialization ended.
+            # Stale content is still rejected by the freshness guard below.
+            self._helper_warming_up = False
             self._helper_failures = 0
             self._next_restart_at = 0.0
             # A queued response can outlive the error it describes while the
@@ -729,8 +959,12 @@ class CodexTerminalReader:
                 if not getattr(self, "_stale_snapshot_reported", False):
                     print("  UIA snapshot stale; waiting for a fresh scan", flush=True)
                     self._stale_snapshot_reported = True
+                _record_reader_diagnostic("stale_response_dropped", reader=self,
+                                          scan_sent_at=scan_sent_at, snapshots=parsed)
                 return None
             self._stale_snapshot_reported = False
+            _record_reader_diagnostic("response_accepted", reader=self,
+                                      scan_sent_at=scan_sent_at, snapshots=parsed)
         return parsed
 
     def close(self) -> None:
@@ -894,31 +1128,20 @@ def _terminal_draft_visible(text: str) -> bool:
 
 
 def pick_recovery_text(viewport_text: str) -> str:
-    """Return the 'continue' command that matches the terminal's UI language.
-
-    An explicit CODEX_AUTO_CONFIRM_RECOVERY_TEXT always wins.  Otherwise a single
-    CJK glyph anywhere in the visible viewport is treated as evidence that the
-    Codex UI is localized to Chinese.
-    """
     if CONFIGURED_RECOVERY_TEXT:
         return CONFIGURED_RECOVERY_TEXT
-    for ch in viewport_text or "":
-        if "一" <= ch <= "鿿":
-            return RECOVERY_TEXT_ZH
+    if any("一" <= ch <= "鿿" for ch in (viewport_text or "")):
+        return RECOVERY_TEXT_ZH
     return RECOVERY_TEXT_EN
 
-
 def _own_continue_draft_visible(text: str, tracker: ErrorRecoveryTracker) -> bool:
-    """Allow the monitor's just-posted Continue text during a retry window."""
-    if (
-        tracker.latched_signature not in CONTINUOUS_RECOVERY_SIGNATURES
-        or not tracker.semantic_retry_pending
-    ):
+    """Allow a monitor-owned Continue prompt while recovery is pending."""
+    if tracker.latched_signature not in CONTINUOUS_RECOVERY_SIGNATURES:
+        return False
+    if not tracker.semantic_retry_pending:
         return False
     last_delivery_at = tracker.last_delivery_at
     if last_delivery_at is None:
-        return False
-    if time.monotonic() - last_delivery_at > max(5.0, tracker.semantic_retry_seconds + 2.0):
         return False
     prompts = [
         line for line in (text or "").splitlines()
@@ -926,7 +1149,27 @@ def _own_continue_draft_visible(text: str, tracker: ErrorRecoveryTracker) -> boo
     ]
     if not prompts:
         return False
-    return _submitted_continue_prompt(prompts[-1], tracker)
+    prompt = prompts[-1]
+    if not _submitted_continue_prompt(prompt, tracker):
+        return False
+    content = _continue_prompt_fingerprint(prompt)
+    if content is None:
+        return False
+    age = time.monotonic() - last_delivery_at
+    if age <= max(5.0, tracker.semantic_retry_seconds + 2.0):
+        tracker.owned_continue_prompt = content
+        return True
+    return tracker.owned_continue_prompt == content
+
+
+def _monitor_owned_continue_visible(text: str, tracker: ErrorRecoveryTracker) -> bool:
+    if not tracker.working_seen or tracker.continuation_checkpoint is None:
+        return False
+    return any(
+        _submitted_continue_prompt(line, tracker)
+        for line in (text or "").splitlines()
+        if line.lstrip().startswith(TERMINAL_PROMPT_MARKERS)
+    )
 
 
 def _recovery_input_readback_complete(text: str, tracker: ErrorRecoveryTracker) -> bool:
@@ -979,13 +1222,21 @@ def _recovery_cropped_retry_readback_usable(text: str, signature: str | None, tr
 
 
 def _submitted_continue_prompt(line: str, tracker=None) -> bool:
-    content = normalize_terminal_text(line.lstrip()[1:])
-    content = re.sub(r"[\u2800-\u28ff]+$", "", content).rstrip("•◦").strip()
+    if not line.lstrip().startswith(TERMINAL_PROMPT_MARKERS):
+        return False
+    content = _continue_prompt_fingerprint(line)
     sent = getattr(tracker, "last_continue_text", None) or AUTO_CONTINUE_MESSAGE
     accepted = {normalize_terminal_text(sent)}
     if sent == AUTO_CONTINUE_MESSAGE:
         accepted.add("继续")
     return content in accepted
+
+def _continue_prompt_fingerprint(line: str) -> str | None:
+    if not line.lstrip().startswith(TERMINAL_PROMPT_MARKERS):
+        return None
+    content = normalize_terminal_text(line.lstrip()[1:])
+    content = re.sub(r"[\u2800-\u28ff]+$", "", content).rstrip("•◦").strip()
+    return content or None
 
 
 def _recovery_continuation_checkpoint(text: str, tracker=None) -> tuple[str, bool] | None:
@@ -1054,7 +1305,9 @@ def _recovery_output_lines(text: str, *, status_area_only: bool = True) -> list[
         if in_prompt and (not line.strip() or line[0].isspace()):
             continue
         in_prompt = False
-        if in_tool and normalize_terminal_text(line) in APPROVAL_HEADINGS:
+        if in_tool and (normalize_terminal_text(line) in APPROVAL_HEADINGS
+                        or (candidate := _confirmation_menu_parts("\n".join(lines[index:])))
+                        and candidate['start'] == 0 and candidate['once']):
             # Native overlays indent their heading/body below the Running row,
             # but paint their selected control at the outer terminal column.
             # An indented printed menu remains tool output; a live draft above
@@ -1062,8 +1315,7 @@ def _recovery_output_lines(text: str, *, status_area_only: bool = True) -> list[
             tail = lines[index + 1:]
             prompts = [row for row in tail if row.startswith(TERMINAL_PROMPT_MARKERS)]
             if (len(prompts) == 1 and re.match(r"^[›»>]\s*\d+[.)]\s+", prompts[0])
-                    and next((normalize_terminal_text(row) for row in reversed(tail) if row.strip()), "")
-                    == ACTION_REQUIRED_CONFIRMATION_FOOTER):
+                    and _confirmation_footer(next((row for row in reversed(tail) if row.strip()), ""))):
                 in_tool = False
         if re.match(r"^[•◦]\s+(?:ran|running)\b", line, re.IGNORECASE):
             in_tool = True
@@ -1500,6 +1752,7 @@ class ErrorRecoveryTracker:
         self.delivery_attempts = 0
         self.delivery_pending = False
         self.semantic_retry_pending = False
+        self.owned_continue_prompt: str | None = None
         self.last_delivery_at: float | None = None
         self.cancellation_seen = False
         self.reconnecting_seen = False
@@ -1711,6 +1964,8 @@ class ErrorRecoveryTracker:
             # The delivery budget counts consecutive failed posts. Successful
             # but unacknowledged capacity activations use the paced interval.
             self.delivery_attempts = 0
+        elif self.latched_signature not in CONTINUOUS_RECOVERY_SIGNATURES:
+            self.owned_continue_prompt = None
         else:
             self.delivery_attempts += 1
         self.last_delivery_at = now
@@ -1731,6 +1986,7 @@ class ErrorRecoveryTracker:
         self.delivery_attempts = 0
         self.delivery_pending = False
         self.semantic_retry_pending = False
+        self.owned_continue_prompt = None
         self.last_delivery_at = None
         self.cancellation_seen = False
         self.reconnecting_seen = False
@@ -2127,7 +2383,7 @@ def find_window_by_title(predicate, *, window_guard=None):
             return False
         return True
 
-    wnd_enum_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    wnd_enum_proc = WINDOW_ENUM_PROC
     user32.EnumWindows(wnd_enum_proc(enum_callback), 0)
     return result_pid, result_hwnd, result_title
 
@@ -2174,12 +2430,12 @@ def find_input_target(hwnd: int | None) -> int | None:
         owner_hwnd = user32.GetWindow(candidate_hwnd, GW_OWNER)
         if not owner_hwnd:
             owner_hwnd = user32.GetParent(candidate_hwnd)
-        if int(owner_hwnd) == int(hwnd):
+        if owner_hwnd and int(owner_hwnd) == int(hwnd):
             pseudoconsole_hwnd = candidate_hwnd
             return False
         return True
 
-    wnd_enum_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    wnd_enum_proc = WINDOW_ENUM_PROC
     user32.EnumWindows(wnd_enum_proc(enum_windows_callback), 0)
     if pseudoconsole_hwnd:
         return pseudoconsole_hwnd
@@ -2193,7 +2449,7 @@ def find_input_target(hwnd: int | None) -> int | None:
             inputsite_hwnd = child_hwnd
         return True
 
-    child_enum_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    child_enum_proc = WINDOW_ENUM_PROC
     user32.EnumChildWindows(hwnd, child_enum_proc(enum_child_callback), 0)
     return inputsite_hwnd or hwnd
 
@@ -2210,7 +2466,7 @@ def find_inputsite_target(hwnd: int | None) -> int | None:
             return False
         return True
 
-    child_enum_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    child_enum_proc = WINDOW_ENUM_PROC
     user32.EnumChildWindows(hwnd, child_enum_proc(enum_callback), 0)
     return result_hwnd or hwnd
 
@@ -2440,7 +2696,8 @@ def process_codex_recovery_snapshots(
 
     if any(
         _terminal_draft_visible(str(snapshot.get("text", "")))
-        and not _own_continue_draft_visible(str(snapshot.get("text", "")), tracker)
+        and not (_own_continue_draft_visible(str(snapshot.get("text", "")), tracker)
+                 or _monitor_owned_continue_visible(str(snapshot.get("text", "")), tracker))
         for snapshot in snapshots
         if isinstance(snapshot, dict)
     ):
@@ -2495,7 +2752,9 @@ def process_codex_recovery_snapshots(
             any(snapshot.get("input_ambiguous") for snapshot in target)
             or any(_recovery_state(text)[1] or _queued_submission_visible(text)
                    or codex_approval_prompt_visible(text)
-                   or (_terminal_draft_visible(text) and not _own_continue_draft_visible(text, tracker))
+                   or (_terminal_draft_visible(text)
+                       and not (_own_continue_draft_visible(text, tracker)
+                                or _monitor_owned_continue_visible(text, tracker)))
                    for text in texts)
         )
         complete = any(_recovery_input_readback_complete(text, tracker) for text in texts)
@@ -2516,13 +2775,11 @@ def process_codex_recovery_snapshots(
             record_recovery_decision(hwnd, signature, "incomplete", snapshots, target)
             return False, signature, None
 
-        recovery_text = pick_recovery_text("\n".join(texts))
-
         def guarded_sender(target_hwnd):
             record_recovery_decision(hwnd, signature, "authorized", snapshots, target)
             try:
-                delivered = bool(sender(target_hwnd, recovery_text)
-                                 if sender is send_continue else sender(target_hwnd))
+                recovery_text = pick_recovery_text("\n".join(texts))
+                delivered = bool(sender(target_hwnd, recovery_text) if sender is send_continue else sender(target_hwnd))
                 if delivered and sender is send_continue:
                     tracker.last_continue_text = recovery_text
             except Exception:
@@ -2540,8 +2797,7 @@ def process_codex_recovery_snapshots(
     if not tracker.observe_error(signature, continuation_checkpoint=continuation_checkpoint):
         return False, signature, None
     try:
-        recovery_text = pick_recovery_text("\n".join(
-            str(snapshot.get("text", "")) for snapshot in snapshots))
+        recovery_text = pick_recovery_text("\n".join(str(snapshot.get("text", "")) for snapshot in snapshots))
         delivered = bool(sender(hwnd, recovery_text) if sender is send_continue else sender(hwnd))
         if delivered and sender is send_continue:
             tracker.last_continue_text = recovery_text
@@ -2744,7 +3000,8 @@ def process_codex_recovery_snapshots_multi(
         # and the delivery budget so clearing the draft can resume recovery.
         if any(
             _terminal_draft_visible(str(snapshot.get("text", "")))
-            and not _own_continue_draft_visible(str(snapshot.get("text", "")), tracker)
+            and not (_own_continue_draft_visible(str(snapshot.get("text", "")), tracker)
+                     or _monitor_owned_continue_visible(str(snapshot.get("text", "")), tracker))
             for snapshot in window_snapshots
         ):
             continue
@@ -3114,14 +3371,14 @@ def auto_enter_loop() -> None:
                 print(f"  Approval health error: {type(exc).__name__}: {exc}", flush=True)
 
             try:
-                hwnd, _title = find_action_required_window()
+                hwnd, title = find_action_required_window()
             except Exception as exc:
                 print(
                     f"  Monitor iteration error (title detector): "
                     f"{type(exc).__name__}: {exc}",
                     flush=True,
                 )
-                hwnd, _title = None, ""
+                hwnd = None
             # A title may remain stale after a dialog disappears. All terminal
             # approval input belongs to the semantic snapshot path above and
             # its per-HWND tracker; titles are informational only. A separate
@@ -3281,6 +3538,7 @@ def main() -> int:
             print("  Missing dependency: pynput. Run this with the same Python environment used by the shortcut.")
             return 1
 
+        _start_reader_diagnostics()
         worker = threading.Thread(target=auto_enter_loop, daemon=True)
         worker.start()
 

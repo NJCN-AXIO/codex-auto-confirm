@@ -1351,9 +1351,11 @@ class TerminalReaderTests(unittest.TestCase):
         reader._process = FakeProcess()
         reader._reader_thread = None
 
-        with patch.object(mod.time, "monotonic", side_effect=(0.0, 0.1, 2.0)):
+        with patch.object(mod.time, "monotonic", return_value=0.0) as clock:
             self.assertTrue(reader.request_scan())
+            clock.return_value = 0.1
             self.assertFalse(reader.request_scan())
+            clock.return_value = 2.0
             self.assertTrue(reader.request_scan())
 
         self.assertEqual(reader._process.stdin.writes, ["scan\n", "scan\n"])
@@ -1384,9 +1386,10 @@ class TerminalReaderTests(unittest.TestCase):
         reader._process = FakeProcess()
         reader._reader_thread = None
 
-        with patch.object(mod.time, "monotonic", side_effect=(0.0, 2.0)):
+        with patch.object(mod.time, "monotonic", return_value=0.0) as clock:
             self.assertTrue(reader.request_scan())
             reader._responses.put("[]\n")
+            clock.return_value = 2.0
             self.assertFalse(reader.request_scan())
 
         self.assertEqual(reader.poll(), [])

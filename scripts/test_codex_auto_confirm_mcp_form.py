@@ -10,7 +10,7 @@ tool"read_text"?
 
 format: markdown
 scope:tabId:
-page1000000001
+page1226814454
 
 › 1. Allow
    Run the tool and continue
@@ -21,6 +21,19 @@ page1000000001
   4. Cancel
    Cancel this tool call
 
+enter to submit  esc to cancel
+'''
+QUERY_FORM = '''Field 1/1 (1 required unanswered)
+Allow the huashu-chrome MCP server to run tool "query"?
+
+contains: 658257158717
+html: true
+limit: 5
+
+› 1. Allow                  Run the tool and continue.
+  2. Allow for this session Run the tool and remember this choice for this session.
+  3. Always allow           Run the tool and remember this choice for future tool calls.
+  4. Cancel                 Cancel this tool call.
 enter to submit  esc to cancel
 '''
 WORKING = '• Working (2s • esc to interrupt)'
@@ -50,6 +63,59 @@ class MCPFormTests(unittest.TestCase):
         text = '\r\n'.join(row.ljust(120) for row in FORM.splitlines()) + '\r\n'
         self.assertTrue(self.module.codex_approval_prompt_visible(text))
         self.assertEqual(self.scan(text), [(901, True)])
+
+    def test_query_screenshot_confirms_with_required_status_and_inline_periods(self):
+        for text in (QUERY_FORM,
+                     '\r\n'.join(row.ljust(120) for row in QUERY_FORM.splitlines()) + '\r\n'):
+            with self.subTest(text=text):
+                self.trackers.clear()
+                self.assertTrue(self.module.codex_approval_prompt_visible(text))
+                self.assertFalse(self.module._terminal_draft_visible(text))
+                self.assertEqual(self.scan(text), [(901, True)])
+
+    def test_required_status_and_description_periods_each_preserve_single_allow(self):
+        for text in (FORM.replace('Field 1/1', 'Field 1/1 (1 required unanswered)'),
+                     QUERY_FORM.replace(' (1 required unanswered)', '')):
+            with self.subTest(text=text):
+                self.trackers.clear()
+                self.assertEqual(self.scan(text), [(901, True)])
+
+    def test_query_status_and_description_redraw_do_not_create_a_new_request(self):
+        self.scan(QUERY_FORM)
+        redraw = QUERY_FORM.replace(' (1 required unanswered)', '').replace(
+            'continue.', 'continue').replace('call.', 'call')
+        self.scan(redraw)
+        self.sender.assert_called_once_with(901)
+        self.assertEqual(self.module._approval_request_key(QUERY_FORM),
+                         self.module._approval_request_key(redraw))
+        self.scan(QUERY_FORM.replace('658257158717', '658257158718'))
+        self.assertEqual(self.sender.call_count, 2)
+
+    def test_query_form_keeps_selection_completeness_history_and_recovery_guards(self):
+        blocked = [QUERY_FORM.replace('› 1.', '  1.').replace(f'  {n}.', f'› {n}.')
+                   for n in (2, 3, 4)] + [
+            QUERY_FORM.replace('› 1.', '  1.'),
+            QUERY_FORM.replace('Field 1/1', 'Field 1/2'),
+            QUERY_FORM.replace('(1 required unanswered)', '(1 required unanswered) extra'),
+            QUERY_FORM.replace('enter to submit  esc to cancel', ''),
+            QUERY_FORM.split('  2.')[0],
+        ]
+        for text in blocked:
+            with self.subTest(text=text):
+                self.assertFalse(self.module.codex_approval_prompt_visible(text))
+                self.assertEqual(self.scan(text), [])
+                sender = Mock(return_value=True)
+                self.module.process_codex_recovery_snapshots_multi(
+                    [frame('■ Model capacity reached\n' + text)], {}, sender)
+                sender.assert_not_called()
+        for text in ('› copied form\n' + QUERY_FORM,
+                     '• Ran echo example\n' + '\n'.join('  ' + r for r in QUERY_FORM.splitlines()),
+                     QUERY_FORM + '\n' + WORKING,
+                     QUERY_FORM + '\n› unfinished draft'):
+            with self.subTest(text=text):
+                self.assertFalse(self.module.codex_approval_prompt_visible(text))
+                self.assertEqual(self.scan(text), [])
+        self.sender.assert_not_called()
 
     def test_session_permanent_cancel_missing_selection_or_incomplete_form_never_send(self):
         for text in [FORM.replace('› 1.', '  1.').replace(f'  {n}.', f'› {n}.') for n in (2,3,4)] + [
@@ -106,7 +172,7 @@ class MCPFormTests(unittest.TestCase):
     def test_requests_are_distinct_after_old_command_and_do_not_replay_A_B_A(self):
         self.scan(MENU)
         self.scan(FORM)
-        other = FORM.replace('page1000000001', 'page1000000002')
+        other = FORM.replace('page1226814454', 'page1226814455')
         self.scan(other)
         self.scan(FORM)
         self.assertEqual(self.sender.call_count, 3)

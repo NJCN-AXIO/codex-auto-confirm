@@ -158,6 +158,63 @@ class ContinuousRecoveryTests(unittest.TestCase):
                 [echo], {951: tracker}, sender), [(951, "model-capacity", True)])
         self.assertEqual(calls, [951, 951])
 
+    def test_owned_continue_draft_keeps_retrying_until_working(self):
+        mod = load_module()
+        tracker = mod.ErrorRecoveryTracker()
+        tracker.semantic_retry_seconds = 3.0
+        calls = []
+        sender = lambda hwnd: calls.append(hwnd) or True
+        first = snapshot(CAPACITY + "\n› ")
+        own_draft = snapshot(CAPACITY + "\n› 继续！")
+        working = snapshot("◦ Working (12s • esc to interrupt)\n" + CAPACITY + "\n› ")
+
+        with patch.object(mod.time, "monotonic", return_value=0.0):
+            self.assertEqual(mod.process_codex_recovery_snapshots(
+                [first], tracker, sender), (True, "model-capacity", True))
+        # The first readback of our own prompt establishes ownership.  A later
+        # retry must remain eligible even when the prompt has been visible for
+        # longer than the short user-draft grace window.
+        with patch.object(mod.time, "monotonic", return_value=3.0):
+            self.assertEqual(mod.process_codex_recovery_snapshots(
+                [own_draft], tracker, sender), (True, "model-capacity", True))
+        with patch.object(mod.time, "monotonic", return_value=20.0):
+            self.assertEqual(mod.process_codex_recovery_snapshots(
+                [own_draft], tracker, sender), (True, "model-capacity", True))
+        with patch.object(mod.time, "monotonic", return_value=21.0):
+            self.assertEqual(mod.process_codex_recovery_snapshots(
+                [working], tracker, sender), (False, None, None))
+        self.assertEqual(calls, [951, 951, 951])
+
+    def test_owned_continue_draft_survives_fresh_readback_until_working(self):
+        mod = load_module()
+        tracker = mod.ErrorRecoveryTracker()
+        tracker.semantic_retry_seconds = 3.0
+        calls = []
+        state = {"own": False}
+        empty = snapshot(CAPACITY + "\n› \ngpt-6-astra xhigh · project")
+        own = snapshot(CAPACITY + "\n› 继续！\ngpt-6-astra xhigh · project")
+        working = snapshot("◦ Working (12s • esc to interrupt)\n" + CAPACITY +
+                           "\n› \ngpt-6-astra xhigh · project")
+
+        def readback():
+            return [own if state["own"] else empty]
+
+        def sender(hwnd):
+            calls.append(hwnd)
+            state["own"] = True
+            return True
+
+        for now, current in ((0.0, empty), (3.0, own), (20.0, own)):
+            with patch.object(mod.time, "monotonic", return_value=now):
+                self.assertEqual(mod.process_codex_recovery_snapshots(
+                    [current], tracker, sender, readback=readback),
+                    (True, "model-capacity", True))
+        with patch.object(mod.time, "monotonic", return_value=21.0):
+            self.assertEqual(mod.process_codex_recovery_snapshots(
+                [working], tracker, sender, readback=readback),
+                (False, None, None))
+        self.assertEqual(calls, [951, 951, 951])
+
 
 if __name__ == "__main__":
     unittest.main()
